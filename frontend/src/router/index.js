@@ -130,6 +130,13 @@ const router = createRouter({
       meta: { requiresAuth: true, requiresTier: 'pro' }
     },
     {
+      path: '/metrics/tax-report',
+      name: 'tax-report',
+      component: () => import('@/views/TaxReportView.vue'),
+      // The report is open to every plan; only its file exports are Pro.
+      meta: { requiresAuth: true }
+    },
+    {
       path: '/metrics/allocations',
       name: 'allocation-report',
       component: () => import('@/views/AllocationReportView.vue'),

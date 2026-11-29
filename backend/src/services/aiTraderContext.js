@@ -131,6 +131,17 @@ class AITraderContext {
          WHERE t.user_id = $1
            AND t.exit_price IS NOT NULL
            AND t.entry_time >= NOW() - ($2 * INTERVAL '1 day')
+           -- Same default population as TradeQueries: accounts the trader
+           -- excluded from reports stay out of the observed profile.
+           AND NOT EXISTS (
+             SELECT 1 FROM user_accounts reporting_account
+             WHERE reporting_account.user_id = t.user_id
+               AND reporting_account.account_identifier IS NOT NULL
+               AND reporting_account.account_identifier != ''
+               AND reporting_account.account_identifier = t.account_identifier
+               AND reporting_account.include_in_reports = false
+           )
+           AND NOT COALESCE('sample' = ANY(t.tags), false)
        ),
        hours AS (
          SELECT EXTRACT(HOUR FROM (entry_time AT TIME ZONE tz))::int AS hour, COUNT(*)::int AS n
@@ -351,8 +362,16 @@ class AITraderContext {
         `SELECT p.name, p.description, p.market, p.timeframe, p.side, p.required_strategy,
                 p.required_setup, p.required_tags, p.require_stop_loss, p.minimum_target_r,
                 (SELECT COUNT(*)::int FROM playbook_checklist_items c WHERE c.playbook_id = p.id) AS checklist_items,
-                (SELECT COUNT(*)::int FROM trade_playbook_reviews r WHERE r.playbook_id = p.id) AS reviews,
-                (SELECT AVG(r.adherence_score) FROM trade_playbook_reviews r WHERE r.playbook_id = p.id) AS avg_adherence
+                (SELECT COUNT(*)::int FROM trade_playbook_reviews r
+                   WHERE r.playbook_id = p.id
+                     AND NOT EXISTS (
+                       SELECT 1 FROM trades t WHERE t.id = r.trade_id AND COALESCE('sample' = ANY(t.tags), false)
+                     )) AS reviews,
+                (SELECT AVG(r.adherence_score) FROM trade_playbook_reviews r
+                   WHERE r.playbook_id = p.id
+                     AND NOT EXISTS (
+                       SELECT 1 FROM trades t WHERE t.id = r.trade_id AND COALESCE('sample' = ANY(t.tags), false)
+                     )) AS avg_adherence
          FROM playbooks p
          WHERE p.user_id = $1 AND p.is_active = true
          ORDER BY reviews DESC, p.created_at ASC
@@ -363,8 +382,11 @@ class AITraderContext {
         `SELECT COUNT(*)::int AS reviews,
                 AVG(adherence_score) AS avg_adherence,
                 AVG(CASE WHEN followed_plan THEN 100.0 ELSE 0 END) AS followed_plan_pct
-         FROM trade_playbook_reviews
-         WHERE user_id = $1 AND reviewed_at >= NOW() - ($2 * INTERVAL '1 day')`,
+         FROM trade_playbook_reviews r
+         WHERE r.user_id = $1 AND r.reviewed_at >= NOW() - ($2 * INTERVAL '1 day')
+           AND NOT EXISTS (
+             SELECT 1 FROM trades t WHERE t.id = r.trade_id AND COALESCE('sample' = ANY(t.tags), false)
+           )`,
         [userId, this.BEHAVIOR_WINDOW_DAYS]
       )
     ]);

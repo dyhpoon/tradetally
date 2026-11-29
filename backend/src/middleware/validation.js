@@ -267,6 +267,7 @@ const schemas = {
     originalPnlCurrency: Joi.number().allow(null, ''),
     originalCommissionCurrency: Joi.number().allow(null, ''),
     originalFeesCurrency: Joi.number().allow(null, ''),
+    excursion_unit: Joi.string().valid('dollars', 'points', 'r'),
     mae: Joi.number().allow(null, ''),
     mfe: Joi.number().allow(null, ''),
     postExitMae: Joi.number().allow(null, ''),
@@ -425,6 +426,7 @@ const schemas = {
     originalPnlCurrency: Joi.number().allow(null, ''),
     originalCommissionCurrency: Joi.number().allow(null, ''),
     originalFeesCurrency: Joi.number().allow(null, ''),
+    excursion_unit: Joi.string().valid('dollars', 'points', 'r'),
     mae: Joi.number().allow(null, ''),
     mfe: Joi.number().allow(null, ''),
     postExitMae: Joi.number().allow(null, ''),
@@ -822,6 +824,7 @@ const schemas = {
 
   aiCreateChat: Joi.object({
     message: Joi.string().trim().max(4000).required(),
+    accounts: Joi.array().items(Joi.string().trim().max(200)).max(20),
     request_id: Joi.string().trim().max(100).pattern(/^[a-zA-Z0-9_-]+$/),
     apiKey: Joi.string().trim().max(500),
     modelName: Joi.string().trim().max(200)
@@ -829,6 +832,7 @@ const schemas = {
 
   aiFollowup: Joi.object({
     message: Joi.string().trim().max(4000).required(),
+    accounts: Joi.array().items(Joi.string().trim().max(200)).max(20),
     apiKey: Joi.string().trim().max(500),
     modelName: Joi.string().trim().max(200)
   }),
@@ -838,6 +842,8 @@ const schemas = {
   }),
 
   brokerSyncIbkrConnection: Joi.object({
+    ibkr_trade_confirmation_query_id: nullableString(100),
+    ibkr_confirmation_interval_minutes: Joi.number().integer().min(15).max(1440).multiple(15),
     flexToken: Joi.string().trim().required(),
     flexQueryId: Joi.string().trim().required(),
     accountLabel: nullableString(255),
@@ -875,6 +881,8 @@ const schemas = {
   }),
 
   brokerSyncConnectionUpdate: Joi.object({
+    ibkr_trade_confirmation_query_id: nullableString(100),
+    ibkr_confirmation_interval_minutes: Joi.number().integer().min(15).max(1440).multiple(15),
     accountLabel: nullableString(255),
     autoSyncEnabled: Joi.boolean(),
     syncFrequency: Joi.string().valid('manual', 'hourly', 'every_4_hours', 'every_6_hours', 'every_12_hours', 'daily'),
@@ -884,6 +892,7 @@ const schemas = {
   }).min(1),
 
   brokerSyncManualSync: Joi.object({
+    report_type: Joi.string().valid('activity', 'trade_confirmation', 'all'),
     startDate: nullableDate,
     endDate: nullableDate
   }),

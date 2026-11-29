@@ -1,5 +1,6 @@
 const READ_SCOPES = Object.freeze([
   'trades:read',
+  'trade-media:read',
   'analytics:read',
   'watchlists:read',
   'accounts:read',
@@ -9,6 +10,7 @@ const READ_SCOPES = Object.freeze([
 
 const WRITE_SCOPES = Object.freeze([
   'trades:write',
+  'trade-media:write',
   'watchlists:write',
   'alerts:write'
 ]);
