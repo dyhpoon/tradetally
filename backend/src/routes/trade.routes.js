@@ -416,6 +416,7 @@ router.get('/analytics', flexibleAuth, requireApiScope('trades:read'), tradeCont
  */
 router.get('/analytics/monthly', flexibleAuth, requireApiScope('trades:read'), tradeController.getMonthlyPerformance);
 router.get('/analytics/partial-exits', flexibleAuth, requireApiScope('trades:read'), requiresTier('pro'), tradeController.getPartialExitAnalytics);
+router.get('/import-insight', authenticate, tradeController.getImportInsight);
 
 /**
  * @swagger
@@ -926,11 +927,11 @@ router.delete('/:id/attachments/:attachmentId', authenticate, tradeController.de
 // Image-specific routes
 const blobImageUpload = require('../middleware/blobImageUpload');
 router.post('/:id/images/upload-token', authenticate, blobImageUpload.createUploadToken('trades'));
-router.post('/:id/images', authenticate, blobImageUpload.receiveImage('trades', imageUpload.array('images', 10), tradeController.uploadTradeImages));
-router.get('/:id/images/:filename', optionalAuth, tradeController.getTradeImage);
-router.delete('/:id/images/:attachmentId', authenticate, tradeController.deleteTradeImage);
+router.post('/:id/images', flexibleAuth, requireApiScope('trade-media:write'), blobImageUpload.receiveImage('trades', imageUpload.array('images', 10), tradeController.uploadTradeImages));
+router.get('/:id/images/:filename', flexibleOptionalAuth, requireApiScope('trade-media:read'), tradeController.getTradeImage);
+router.delete('/:id/images/:attachmentId', flexibleAuth, requireApiScope('trade-media:write'), tradeController.deleteTradeImage);
 // Chart management routes
-router.post('/:id/charts', authenticate, tradeController.addTradeChart);
+router.post('/:id/charts', flexibleAuth, requireApiScope('trade-media:write'), tradeController.addTradeChart);
 router.delete('/:id/charts/:chartId', authenticate, tradeController.deleteTradeChart);
 router.post('/:id/comments', authenticate, tradeController.addComment);
 router.get('/:id/comments', optionalAuth, tradeController.getComments);

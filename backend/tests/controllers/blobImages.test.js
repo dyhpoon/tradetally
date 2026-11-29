@@ -190,7 +190,9 @@ test('an owner reads a private image through the existing API with no-store head
   expect(response.headers['cache-control']).toBe('private, no-store');
   expect(response.body).toEqual(png);
   expect(blob.get).toHaveBeenCalledWith('trades/chart.png', { access: 'private', useCache: false });
-  expect(db.query).toHaveBeenCalledWith(expect.stringContaining("regexp_replace"), ['trade1', 'chart.png']);
+  expect(db.query).toHaveBeenCalledWith(expect.stringContaining('ta.trade_id = $1'), [
+    'trade1', '/api/trades/trade1/images/chart.png', '/api/v1/trades/trade1/images/chart.png'
+  ]);
 });
 
 test('streams private images larger than the Vercel buffered-response limit', async () => {
