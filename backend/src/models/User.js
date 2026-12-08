@@ -5,6 +5,7 @@ const encryptionService = require('../services/brokerSync/encryptionService');
 const tierCache = require('../services/tierCache');
 const settingsCache = require('../services/settingsCache');
 const { normalizeEmail } = require('../utils/normalizeEmail');
+const { invalidateUserTimezoneCache } = require('../utils/timezone');
 
 // Reset and email-verification tokens are stored as sha256 hashes so a read-only
 // DB disclosure (backup dump, replica snapshot) can't be turned into live account-
@@ -147,6 +148,9 @@ class User {
     `;
 
     const result = await db.query(query, values);
+    if (updates.timezone !== undefined) {
+      invalidateUserTimezoneCache(id);
+    }
     return result.rows[0];
   }
 
@@ -587,6 +591,14 @@ class User {
     return parseInt(result.rows[0].count);
   }
 
+  // True once any account exists, active or not. REGISTRATION_MODE=disabled
+  // still lets the very first account (the admin) register on a fresh
+  // instance; deactivated accounts count so the bypass never reopens later.
+  static async hasAnyUsers() {
+    const result = await db.query('SELECT EXISTS (SELECT 1 FROM users) AS has_users');
+    return result.rows[0]?.has_users === true;
+  }
+
   // Admin user management methods
   static async getAllUsers(limit = 25, offset = 0, filters = {}) {
     try {
@@ -810,6 +822,22 @@ class User {
   }
 
   static async deleteUser(userId, options = {}) {
+    // PostgreSQL aborts a deadlocked transaction in full. Retry only the DB
+    // work, so billing cancellation in the controller is not repeated.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.deleteUserTransaction(userId, options);
+      } catch (error) {
+        if (error.code !== '40P01' || attempt >= 2) {
+          throw error;
+        }
+        // The transaction helper has rolled back and released its connection.
+        await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+      }
+    }
+  }
+
+  static async deleteUserTransaction(userId, options) {
     const { deletionType = 'admin', deletedByAdminId = null } = options;
 
     // Start a transaction to ensure all deletions succeed or fail together
@@ -817,6 +845,11 @@ class User {
 
     try {
       await client.query('BEGIN');
+
+      // Lock the user row first before any cascading child deletes so
+      // concurrent operations (such as leaderboard refreshes) acquire parent
+      // locks in the same order and avoid deadlocks.
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
 
       // Capture user info before deletion for analytics tracking
       const userInfoQuery = `
@@ -853,7 +886,6 @@ class User {
 
       // Delete user settings
       await client.query('DELETE FROM user_settings WHERE user_id = $1', [userId]);
-      settingsCache.invalidate(userId);
 
       // Delete API keys
       await client.query('DELETE FROM api_keys WHERE user_id = $1', [userId]);
@@ -884,6 +916,7 @@ class User {
       const result = await client.query(query, [userId]);
 
       await client.query('COMMIT');
+      settingsCache.invalidate(userId);
 
       return result.rowCount > 0;
     } catch (error) {

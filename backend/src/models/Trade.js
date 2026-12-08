@@ -6,12 +6,20 @@ const { getFuturesPointValue, getFuturesTickSize, extractUnderlyingFromFuturesSy
 const { computeTradePnl } = require('../services/pnlEngine');
 const logger = require('../utils/logger');
 const { toSnakeCase } = require('../utils/caseConvert');
+
+// Trade-level import warnings are stored as a JSON array or SQL NULL (never an
+// empty array), so "no warnings" is a single, indexable state.
+function serializeImportWarnings(value) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  return JSON.stringify(value);
+}
 const { buildTradeDateRangeClause } = require('../utils/tradeDateFilter');
 const OptionStrategyGroupingService = require('../services/optionStrategyGroupingService');
 const { getPublicTradeSqlColumns } = require('../utils/publicTrade');
 const BrokerTradeExclusions = require('../services/brokerTradeExclusions');
 const AppError = require('../utils/AppError');
 const { convertExcursionInputs } = require('../utils/excursionUnits');
+const memoryCache = require('../utils/cache');
 /**
  * Round a numeric value to fit database precision
  * DECIMAL(20, 8) allows up to 12 integer digits and 8 decimal places
@@ -158,7 +166,8 @@ class Trade {
       brokerConnectionId, accountIdentifier, account_identifier, broker_trade_id,
       conid, manualTargetHitFirst,
       postExitWindowOverrideMinutes, post_exit_window_override_minutes,
-      postExitMae, postExitMfe, post_exit_mae, post_exit_mfe
+      postExitMae, postExitMfe, post_exit_mae, post_exit_mfe,
+      importWarnings, import_warnings
     } = tradeData;
 
     // Use snake_case version if provided, fallback to camelCase for legacy support
@@ -674,9 +683,9 @@ class Trade {
         original_currency, exchange_rate, original_entry_price_currency, original_exit_price_currency,
         original_pnl_currency, original_commission_currency, original_fees_currency,
         stop_loss, take_profit, take_profit_targets, r_value, chart_url, broker_connection_id, account_identifier, conid, manual_target_hit_first,
-        post_exit_window_override_minutes, post_exit_mae, post_exit_mfe, broker_trade_id
+        post_exit_window_override_minutes, post_exit_mae, post_exit_mfe, broker_trade_id, import_warnings
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66)
       RETURNING *
     `;
 
@@ -706,7 +715,8 @@ class Trade {
       manualTargetHitFirst || null,
       finalPostExitWindowOverrideMinutes,
       roundToDbPrecision(excursion_values.post_exit_mae ?? excursion_values.postExitMae ?? finalPostExitMae),
-      roundToDbPrecision(excursion_values.post_exit_mfe ?? excursion_values.postExitMfe ?? finalPostExitMfe), broker_trade_id || null
+      roundToDbPrecision(excursion_values.post_exit_mfe ?? excursion_values.postExitMfe ?? finalPostExitMfe), broker_trade_id || null,
+      serializeImportWarnings(importWarnings ?? import_warnings)
     ];
 
     let createdTrade;
@@ -1891,6 +1901,8 @@ class Trade {
         if (key === 'classificationMetadata' || key === 'newsEvents' || key === 'takeProfitTargets') {
           console.log(`[TRADE UPDATE] Saving ${key} as ${dbKey}:`, JSON.stringify(value));
           values.push(JSON.stringify(value));
+        } else if (key === 'importWarnings') {
+          values.push(serializeImportWarnings(value));
         } else {
           values.push(value);
         }
@@ -3272,7 +3284,8 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
 
     const whereBody = `
         WHERE user_id = $1
-          AND EXTRACT(YEAR FROM trade_date) = $2
+          AND trade_date >= make_date($2::int, 1, 1)
+          AND trade_date < make_date($2::int + 1, 1, 1)
           AND exit_price IS NOT NULL
           AND pnl IS NOT NULL${reportingAccountCondition}${extraFilter}`;
 
@@ -3461,6 +3474,10 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
   }
 
   static async getSymbolList(userId) {
+    const cacheKey = `trade_filter_symbols_${userId}`;
+    const cached = memoryCache.get(cacheKey);
+    if (cached) return cached;
+
     const query = `
       SELECT DISTINCT symbol
       FROM trades
@@ -3468,10 +3485,16 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
       ORDER BY symbol
     `;
     const result = await db.query(query, [userId]);
-    return result.rows.map(row => row.symbol);
+    const symbols = result.rows.map(row => row.symbol);
+    memoryCache.set(cacheKey, symbols, 60 * 1000);
+    return symbols;
   }
 
   static async getStrategyList(userId) {
+    const cacheKey = `trade_filter_strategies_${userId}`;
+    const cached = memoryCache.get(cacheKey);
+    if (cached) return cached;
+
     // Return each strategy with how many trades use it, most-used first, so
     // dropdowns can surface the strategies the user actually relies on.
     const query = `
@@ -3491,10 +3514,15 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
       ORDER BY count DESC, name ASC
     `;
     const result = await db.query(query, [userId]);
+    memoryCache.set(cacheKey, result.rows, 60 * 1000);
     return result.rows;
   }
 
   static async getSetupList(userId) {
+    const cacheKey = `trade_filter_setups_${userId}`;
+    const cached = memoryCache.get(cacheKey);
+    if (cached) return cached;
+
     const query = `
       SELECT setup AS name, COUNT(*)::int AS count
       FROM trades
@@ -3503,10 +3531,15 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
       ORDER BY count DESC, setup ASC
     `;
     const result = await db.query(query, [userId]);
+    memoryCache.set(cacheKey, result.rows, 60 * 1000);
     return result.rows;
   }
 
   static async getBrokerList(userId) {
+    const cacheKey = `trade_filter_brokers_${userId}`;
+    const cached = memoryCache.get(cacheKey);
+    if (cached) return cached;
+
     const query = `
       SELECT DISTINCT broker
       FROM trades
@@ -3514,7 +3547,9 @@ const { fxUsd: fxUsdTrade } = require('../utils/tradeFx');
       ORDER BY broker
     `;
     const result = await db.query(query, [userId]);
-    return result.rows.map(row => row.broker);
+    const brokers = result.rows.map(row => row.broker);
+    memoryCache.set(cacheKey, brokers, 60 * 1000);
+    return brokers;
   }
 
   static async getAccountList(userId) {

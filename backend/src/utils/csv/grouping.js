@@ -1,6 +1,7 @@
 const { localToUTC } = require('../timezone');
 const { getExecutionTimeBounds, POSITION_CLOSE_TOLERANCE, normalizePositionQuantity, parseInstrumentData } = require('./shared');
 const { computeTradePnl } = require('../../services/pnlEngine');
+const { createImportWarning, attachImportWarning, IMPORT_WARNING_VERDICTS } = require('./importWarnings');
 
 
 /**
@@ -337,8 +338,13 @@ function normalizeExecutionCollections(trades) {
       trade[field] = trade[field]
         .filter(Boolean)
         .sort((left, right) => {
-          const leftTime = new Date(left.datetime || left.entryTime || left.entry_time || 0).getTime();
-          const rightTime = new Date(right.datetime || right.entryTime || right.entry_time || 0).getTime();
+          // Closing fills stored as { exitTime, exitPrice } have no datetime or
+          // entryTime; without exitTime they sorted to the epoch, ahead of the
+          // fill they close, and a partial close looked like a reversal.
+          const fillTime = execution => execution.datetime || execution.entryTime || execution.entry_time ||
+            execution.exitTime || execution.exit_time || 0;
+          const leftTime = new Date(fillTime(left)).getTime();
+          const rightTime = new Date(fillTime(right)).getTime();
           if (leftTime !== rightTime) {
             return leftTime - rightTime;
           }
@@ -722,7 +728,24 @@ function repairTradeReversals(trades, diagnostics) {
     if (sideMismatch) reasons.push('side mismatch');
     if (quantityMismatch) reasons.push('quantity mismatch');
     if (statusMismatch) reasons.push('status mismatch');
-    diagnostics.warnings.push(`Repaired inconsistent trade for ${trade.symbol} into ${rebuilt.length} trades (${reasons.join(', ')})`);
+    const summary = `Repaired inconsistent trade for ${trade.symbol} into ${rebuilt.length} trades (${reasons.join(', ')})`;
+    diagnostics.warnings.push(summary);
+
+    // A reversal is a fill that crossed through flat; splitting it is exact, so
+    // the user can ignore it. Anything else means the stored totals disagreed
+    // with the fills and deserves a look.
+    const warning = createImportWarning({
+      code: 'position_repaired',
+      message: sawFlip
+        ? `Split from a fill that reversed the ${trade.symbol} position`
+        : `Rebuilt from its fills because the imported totals did not match them`,
+      detail: sawFlip
+        ? 'One order closed the existing position and opened the opposite one. The import split it into two trades so each round trip stands alone. Nothing to fix.'
+        : `The imported trade reported a side, quantity, or status that did not match its fills (${reasons.join(', ')}). The trade was rebuilt from the fills. Check that the entry, exit, and quantity look right.`,
+      verdict: sawFlip ? IMPORT_WARNING_VERDICTS.SAFE_TO_IGNORE : IMPORT_WARNING_VERDICTS.REVIEW,
+      summary
+    });
+    rebuilt.forEach(rebuiltTrade => attachImportWarning(rebuiltTrade, warning));
     repairedTrades.push(...rebuilt);
   }
 

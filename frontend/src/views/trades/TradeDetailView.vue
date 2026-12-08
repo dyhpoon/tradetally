@@ -285,6 +285,42 @@
         </div>
       </div>
 
+      <!-- Import warnings: why the importer flagged this trade and whether it
+           needs attention. Dismissing clears the flag from the list as well. -->
+      <div
+        v-if="importWarnings.length > 0"
+        class="rounded-xl border border-yellow-200 bg-yellow-50 p-4 dark:border-yellow-800 dark:bg-yellow-900/20"
+        data-testid="import-warnings-panel"
+      >
+        <div class="flex items-start gap-3">
+          <ExclamationTriangleIcon class="mt-0.5 h-5 w-5 flex-shrink-0 text-yellow-600 dark:text-yellow-400" />
+          <div class="min-w-0 flex-1">
+            <p class="text-sm font-semibold text-yellow-900 dark:text-yellow-100">Flagged during import</p>
+            <ul class="mt-2 space-y-3">
+              <li v-for="(warning, index) in importWarnings" :key="`${warning.code}-${index}`">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-sm text-yellow-900 dark:text-yellow-100">{{ warning.message }}</span>
+                  <span
+                    class="rounded-full px-2 py-0.5 text-xs font-medium"
+                    :class="verdictTone(warning.verdict)"
+                  >{{ verdictLabel(warning.verdict) }}</span>
+                </div>
+                <p v-if="warning.detail" class="mt-1 text-sm text-yellow-800 dark:text-yellow-200">{{ warning.detail }}</p>
+              </li>
+            </ul>
+          </div>
+          <button
+            v-if="isOwner"
+            type="button"
+            class="btn-secondary flex-shrink-0 text-sm"
+            :disabled="dismissingImportWarnings"
+            @click="dismissImportWarnings"
+          >
+            {{ dismissingImportWarnings ? 'Dismissing…' : 'Dismiss' }}
+          </button>
+        </div>
+      </div>
+
       <!-- AI Single Trade Analysis -->
       <ProUpgradePrompt
         v-if="showAIPanel && showProLock"
@@ -1585,8 +1621,9 @@ import { useTradesStore } from '@/stores/trades'
 import { useNotification } from '@/composables/useNotification'
 import { useUserTimezone } from '@/composables/useUserTimezone'
 import { format, formatDistanceToNow, formatDistance } from 'date-fns'
-import { ChartPieIcon, DocumentIcon, ChatBubbleLeftIcon, SparklesIcon, ShareIcon, TrashIcon, PlayIcon, EllipsisHorizontalIcon } from '@heroicons/vue/24/outline'
+import { ChartPieIcon, DocumentIcon, ChatBubbleLeftIcon, SparklesIcon, ShareIcon, TrashIcon, PlayIcon, EllipsisHorizontalIcon, ExclamationTriangleIcon } from '@heroicons/vue/24/outline'
 import ConfidenceMeter from '@/components/common/ConfidenceMeter.vue'
+import { getTradeImportWarnings, verdictLabel, verdictTone } from '@/utils/importWarnings'
 import { useCurrencyFormatter } from '@/composables/useCurrencyFormatter'
 import { useTradePriceFormatter } from '@/composables/useTradePriceFormatter'
 import api from '@/services/api'
@@ -1715,6 +1752,21 @@ const tradeValueMultiplier = computed(() => {
   if (t.instrument_type === 'future' && Number(t.point_value) > 0) return Number(t.point_value)
   return 1
 })
+
+const importWarnings = computed(() => getTradeImportWarnings(trade.value))
+const dismissingImportWarnings = ref(false)
+async function dismissImportWarnings() {
+  if (!trade.value?.id || dismissingImportWarnings.value) return
+  dismissingImportWarnings.value = true
+  try {
+    await api.delete(`/trades/${trade.value.id}/import-warnings`)
+    trade.value = { ...trade.value, import_warnings: null }
+  } catch (err) {
+    console.error('Failed to dismiss import warnings:', err)
+  } finally {
+    dismissingImportWarnings.value = false
+  }
+}
 const allocationModalGroups = computed(() => {
   const byId = new Map(allocationGroups.value.map((group) => [group.id, group]))
   for (const allocation of tradeAllocations.value) {
@@ -1734,18 +1786,54 @@ function formatAllocationPercent(ratio) {
   return `${(Number(ratio || 0) * 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%`
 }
 
+const DETAIL_META_CACHE_TTL_MS = 60 * 1000
+const detailMetaCache = {
+  userId: null,
+  playbooks: null,
+  playbooksAt: 0,
+  qualityProfiles: null,
+  qualityProfilesAt: 0,
+  allocationGroups: null,
+  allocationGroupsAt: 0
+}
+
+function syncDetailMetaCacheUser() {
+  const uid = authStore.user?.id ?? null
+  if (uid && detailMetaCache.userId !== uid) {
+    detailMetaCache.userId = uid
+    detailMetaCache.playbooks = null
+    detailMetaCache.playbooksAt = 0
+    detailMetaCache.qualityProfiles = null
+    detailMetaCache.qualityProfilesAt = 0
+    detailMetaCache.allocationGroups = null
+    detailMetaCache.allocationGroupsAt = 0
+  }
+  return uid
+}
+
 async function loadTradeAllocationFeature() {
   if (!isOwner.value) return
+  const uid = syncDetailMetaCacheUser()
   try {
-    const settingsResponse = await api.get('/settings')
-    allocationEnabled.value = settingsResponse.data?.settings?.tradeAllocationsEnabled === true
+    const cachedSettings = authStore.user?.settings
+    if (cachedSettings && (cachedSettings.trade_allocations_enabled !== undefined || cachedSettings.tradeAllocationsEnabled !== undefined)) {
+      allocationEnabled.value = (cachedSettings.trade_allocations_enabled ?? cachedSettings.tradeAllocationsEnabled) === true
+    } else {
+      const settingsResponse = await api.get('/settings')
+      allocationEnabled.value = settingsResponse.data?.settings?.tradeAllocationsEnabled === true
+    }
     if (!allocationEnabled.value) return
 
+    const hasFreshGroups = uid && detailMetaCache.allocationGroupsAt > 0 && Date.now() - detailMetaCache.allocationGroupsAt < DETAIL_META_CACHE_TTL_MS
     const [groupsResponse, allocationsResponse] = await Promise.all([
-      api.get('/trade-allocations/groups'),
+      hasFreshGroups ? Promise.resolve({ data: { groups: detailMetaCache.allocationGroups } }) : api.get('/trade-allocations/groups'),
       api.get(`/trade-allocations/trades/${trade.value.id}`)
     ])
     allocationGroups.value = groupsResponse.data.groups || []
+    if (uid && !hasFreshGroups) {
+      detailMetaCache.allocationGroups = allocationGroups.value
+      detailMetaCache.allocationGroupsAt = Date.now()
+    }
     tradeAllocations.value = allocationsResponse.data.allocations || []
   } catch (error) {
     console.error('Failed to load trade allocations:', error)
@@ -1865,9 +1953,18 @@ const formatFloat = (value) => {
 const qualityProfiles = ref(null)
 
 async function fetchQualityWeights() {
+  const uid = syncDetailMetaCacheUser()
+  if (uid && detailMetaCache.qualityProfilesAt > 0 && Date.now() - detailMetaCache.qualityProfilesAt < DETAIL_META_CACHE_TTL_MS) {
+    qualityProfiles.value = detailMetaCache.qualityProfiles
+    return
+  }
   try {
     const response = await api.get('/users/quality-weights')
     qualityProfiles.value = response.data.profiles || { stock: response.data.qualityWeights }
+    if (uid) {
+      detailMetaCache.qualityProfiles = qualityProfiles.value
+      detailMetaCache.qualityProfilesAt = Date.now()
+    }
   } catch (error) {
     console.error('Error fetching quality weights:', error)
   }
@@ -2033,10 +2130,19 @@ async function loadPlaybooks() {
     return
   }
 
+  const uid = syncDetailMetaCacheUser()
   try {
     loadingPlaybooks.value = true
-    const response = await api.get('/playbooks', { params: { includeArchived: true } })
-    playbooks.value = response.data.playbooks || []
+    if (uid && detailMetaCache.playbooksAt > 0 && Date.now() - detailMetaCache.playbooksAt < DETAIL_META_CACHE_TTL_MS) {
+      playbooks.value = detailMetaCache.playbooks
+    } else {
+      const response = await api.get('/playbooks', { params: { includeArchived: true } })
+      playbooks.value = response.data.playbooks || []
+      if (uid) {
+        detailMetaCache.playbooks = playbooks.value
+        detailMetaCache.playbooksAt = Date.now()
+      }
+    }
 
     if (trade.value?.playbookAdherenceReview?.playbookId) {
       selectedAdherencePlaybookId.value = trade.value.playbookAdherenceReview.playbookId
@@ -2821,7 +2927,6 @@ async function splitSelectedTrades() {
         await api.post(`/trades/${trade.value.id}/split`, { execution_indices: indices })
         showSuccess('Success', `Trade split successfully`)
         await tradesStore.fetchTrades()
-        await tradesStore.fetchAnalytics()
         router.push('/trades')
       } catch (error) {
         console.error('Failed to split trade:', error)
@@ -2881,6 +2986,16 @@ async function loadTrade() {
   try {
     loading.value = true
     chartImageFailed.value = false // Reset chart image state for new trade
+    // Seed immediately from tradesStore list when navigating from TradeListView
+    // so the header & summary paint with zero spinner delay while full detail loads.
+    const cachedRow = Array.isArray(tradesStore.trades)
+      ? tradesStore.trades.find(t => String(t.id) === String(route.params.id))
+      : null
+    if (cachedRow) {
+      trade.value = { ...cachedRow }
+      initialLoading.value = false
+    }
+
     trade.value = await tradesStore.fetchTrade(route.params.id)
     if (!trade.value.setupQuality) {
       trade.value.setupQuality = {
@@ -2889,10 +3004,12 @@ async function loadTrade() {
         metrics: trade.value.qualityMetrics || null
       }
     }
-    // Owner-only data (playbooks, comments, AI analyses) require auth - skip it for
-    // guests viewing a public trade so their requests don't 401 and bounce them to login.
+    // Unblock initial paint as soon as the trade itself arrives; load secondary
+    // owner metadata in parallel without gating the page on /playbooks.
+    initialLoading.value = false
+    loading.value = false
     if (trade.value && authStore.isAuthenticated) {
-      await loadPlaybooks()
+      loadPlaybooks()
       loadComments()
       loadStoredAIAnalyses()
       fetchQualityWeights()

@@ -183,7 +183,6 @@ import UpdateBanner from '@/components/common/UpdateBanner.vue'
 import EmailVerificationBanner from '@/components/common/EmailVerificationBanner.vue'
 import IOSAppBanner from '@/components/common/IOSAppBanner.vue'
 import BrokerReconnectBanner from '@/components/broker-sync/BrokerReconnectBanner.vue'
-import VersionDisplay from '@/components/common/VersionDisplay.vue'
 import CookieConsentBanner from '@/components/common/CookieConsentBanner.vue'
 import { useRegistrationMode } from '@/composables/useRegistrationMode'
 import { useUiPreferencesStore } from '@/stores/uiPreferences'
@@ -226,6 +225,9 @@ function reloadApp() {
 }
 
 function handleRuntimeError(event) {
+  // Non-fatal diagnostics (unhandled rejections, browser extensions) are
+  // logged without replacing the active page with the crash screen.
+  if (event.detail?.fatal === false) return
   runtimeError.value = event.detail || { message: 'Unexpected application error' }
 }
 

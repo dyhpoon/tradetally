@@ -140,8 +140,12 @@ class TierService {
 
     // Check subscription status
     if (row.subscription_status === 'active') {
-      // Update user's tier based on subscription (background, non-blocking)
-      User.updateTier(userId, 'pro').catch(() => {});
+      // Only sync users.tier when it actually drifted; calling User.updateTier
+      // unconditionally runs an UPDATE + tierCache.invalidate() on every miss,
+      // immediately wiping the tierCache entry we are about to populate.
+      if (row.tier !== 'pro') {
+        User.updateTier(userId, 'pro').catch(() => {});
+      }
       return 'pro';
     }
 
@@ -378,6 +382,56 @@ class TierService {
   }
 
   // ---------------------------------------------------------------------------
+  // Count limits: price alerts, watchlists, symbols per watchlist
+  //
+  // Enforced on create only; items already over the limit are kept. Without
+  // billing (self-hosted) these are unlimited and no count query runs, even
+  // though such users resolve to the 'pro' tier whose cloud limits are finite.
+  // ---------------------------------------------------------------------------
+
+  static async _checkCountLimit(userId, limitKey, countUsage) {
+    const billingEnabled = await this.isBillingEnabled();
+    if (!billingEnabled) {
+      return { allowed: true, limit: null, current: null, tier: 'pro', limitKey };
+    }
+
+    const tier = await this.getUserTier(userId);
+    const limit = getTierLimits(tier)[limitKey];
+    if (limit === null || limit === undefined) {
+      return { allowed: true, limit: null, current: null, tier, limitKey };
+    }
+
+    const current = await countUsage();
+    return { allowed: current < limit, limit, current, tier, limitKey };
+  }
+
+  // Counts active alerts: triggered one-shot alerts are deactivated, not
+  // deleted, and must not use up the allowance.
+  static async canCreatePriceAlert(userId) {
+    return this._checkCountLimit(userId, 'maxPriceAlerts', async () => {
+      const result = await db.query(
+        'SELECT COUNT(*) AS count FROM price_alerts WHERE user_id = $1 AND is_active = true',
+        [userId]
+      );
+      return parseInt(result.rows[0].count, 10);
+    });
+  }
+
+  static async canCreateWatchlist(userId) {
+    return this._checkCountLimit(userId, 'maxWatchlists', async () => {
+      const result = await db.query('SELECT COUNT(*) AS count FROM watchlists WHERE user_id = $1', [userId]);
+      return parseInt(result.rows[0].count, 10);
+    });
+  }
+
+  static async canAddWatchlistSymbol(userId, watchlistId) {
+    return this._checkCountLimit(userId, 'maxSymbolsPerWatchlist', async () => {
+      const result = await db.query('SELECT COUNT(*) AS count FROM watchlist_items WHERE watchlist_id = $1', [watchlistId]);
+      return parseInt(result.rows[0].count, 10);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Broker sync access (Pro feature)
   //
   // Broker sync is Pro-only. Without billing (self-hosted) everyone is 'pro',
@@ -494,7 +548,7 @@ class TierService {
     const watchlistCount = parseInt(watchlistResult.rows[0].watchlist_count);
 
     // Get price alerts count
-    const alertCountQuery = `SELECT COUNT(*) as alert_count FROM price_alerts WHERE user_id = $1`;
+    const alertCountQuery = `SELECT COUNT(*) as alert_count FROM price_alerts WHERE user_id = $1 AND is_active = true`;
     const alertResult = await db.query(alertCountQuery, [userId]);
     const alertCount = parseInt(alertResult.rows[0].alert_count);
 

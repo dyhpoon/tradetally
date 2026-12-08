@@ -252,8 +252,10 @@
           </div>
 
           <!-- Live P&L Preview -->
-          <div v-if="computedPnlPreview.hasValidData" class="mb-4 p-4 rounded-lg border"
-               :class="computedPnlPreview.value >= 0 ? 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800' : 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'">
+          <div v-if="computedPnlPreview?.hasValidData" class="mb-4 p-4 rounded-lg border"
+               :class="computedPnlPreview.value >= 0
+                 ? 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800'
+                 : 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'">
             <div class="flex items-center justify-between">
               <div>
                 <p class="text-sm font-medium text-gray-700 dark:text-gray-300">Estimated P&L</p>
@@ -585,7 +587,7 @@
 
           <div v-else class="text-center py-8 border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg">
             <p class="text-gray-500 dark:text-gray-400 mb-2">No executions added yet</p>
-            <p class="text-sm text-gray-500 dark:text-gray-400">Click "Add Execution" to add your first fill</p>
+            <p class="text-sm text-gray-500 dark:text-gray-400">Click "+ Add Fill" to add a single fill, or "+ Add Complete Trade" to enter an entry and exit together</p>
           </div>
         </div>
 

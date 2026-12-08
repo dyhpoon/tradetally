@@ -62,6 +62,8 @@
           v-if="item.to"
           :to="item.to"
           @click="closeDrawer"
+          @mouseenter="prefetchRoute(item.to)"
+          @focus="prefetchRoute(item.to)"
           class="nav-item group/nav relative"
           :class="[ isCollapsed ? 'justify-center px-0' : '', isItemActive(item) ? 'nav-item--active' : '' ]"
           :title="isCollapsed ? item.name : ''"
@@ -135,6 +137,8 @@
                     v-else
                     :to="sub.to"
                     @click="closeDrawer"
+                    @mouseenter="prefetchRoute(sub.to)"
+                    @focus="prefetchRoute(sub.to)"
                     class="nav-sub-item group/sub"
                     :class="isItemActive(sub) ? 'nav-sub-item--active' : ''"
                     :style="{ animationDelay: `${subIdx * 25}ms` }"
@@ -271,6 +275,8 @@
             <router-link
               to="/profile"
               @click="closeUserMenu"
+              @mouseenter="prefetchRoute('/profile')"
+              @focus="prefetchRoute('/profile')"
               class="popover-item group/item"
               :class="{ 'popover-item--active': $route.name === 'profile' }"
               :style="{ animationDelay: '0ms' }"
@@ -290,6 +296,8 @@
             <router-link
               to="/price-alerts"
               @click="closeUserMenu"
+              @mouseenter="prefetchRoute('/price-alerts')"
+              @focus="prefetchRoute('/price-alerts')"
               class="popover-item group/item"
               :class="{ 'popover-item--active': $route.name === 'price-alerts' }"
               :style="{ animationDelay: '35ms' }"
@@ -310,6 +318,8 @@
               v-if="isAdmin"
               to="/admin/users"
               @click="closeUserMenu"
+              @mouseenter="prefetchRoute('/admin/users')"
+              @focus="prefetchRoute('/admin/users')"
               class="popover-item group/item"
               :class="{ 'popover-item--active': isAdminRouteActive }"
               :style="{ animationDelay: '70ms' }"
@@ -347,6 +357,8 @@
     <router-link
       to="/settings"
       @click="closeDrawer"
+      @mouseenter="prefetchRoute('/settings')"
+      @focus="prefetchRoute('/settings')"
       class="nav-item group/nav border-t border-gray-200/80 dark:border-gray-800/60"
       :class="[ isCollapsed ? 'justify-center px-0' : '', $route.name === 'settings' ? 'nav-item--active' : '' ]"
       :title="isCollapsed ? 'Settings' : ''"
@@ -375,6 +387,21 @@
         <ArrowTopRightOnSquareIcon class="h-3.5 w-3.5 shrink-0 text-gray-400 dark:text-gray-500" />
       </template>
     </a>
+
+    <!-- Install PWA button (shown when browser supports beforeinstallprompt) -->
+    <button
+      v-if="canInstall"
+      type="button"
+      @click="handleInstallApp"
+      class="nav-item group/nav w-full text-left"
+      :class="isCollapsed ? 'justify-center px-0' : ''"
+      :title="isCollapsed ? 'Install App' : ''"
+    >
+      <ArrowDownTrayIcon
+        class="h-5 w-5 shrink-0 text-primary-700 transition-colors group-hover/nav:text-primary-800 dark:text-primary-400 dark:group-hover/nav:text-primary-300"
+      />
+      <span v-if="!isCollapsed" class="flex-1 font-medium text-primary-700 dark:text-primary-300">Install App</span>
+    </button>
 
     <!-- Footer icon row -->
     <div
@@ -407,10 +434,12 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { prefetchRoute } from '@/router'
 import { useAuthStore } from '@/stores/auth'
 import { useUiPreferencesStore } from '@/stores/uiPreferences'
 import { useRegistrationMode } from '@/composables/useRegistrationMode'
 import { useSidebar } from '@/composables/useSidebar'
+import { usePwaInstall } from '@/composables/usePwaInstall'
 import {
   HomeIcon,
   ChartBarSquareIcon,
@@ -423,6 +452,7 @@ import {
   BanknotesIcon,
   UserGroupIcon,
   ArrowUpTrayIcon,
+  ArrowDownTrayIcon,
   ShieldCheckIcon,
   ChevronRightIcon,
   ChevronUpDownIcon,
@@ -448,6 +478,12 @@ const authStore = useAuthStore()
 const uiPreferencesStore = useUiPreferencesStore()
 const { isBillingEnabled } = useRegistrationMode()
 const { drawerOpen, collapsed, closeDrawer, toggleCollapsed, expandSidebar } = useSidebar()
+const { canInstall, promptInstall } = usePwaInstall()
+
+async function handleInstallApp() {
+  await promptInstall()
+  closeDrawer()
+}
 
 const sidebarRef = ref(null)
 const userBlockRef = ref(null)
@@ -550,7 +586,8 @@ const navItems = computed(() => {
       icon: ArrowUpTrayIcon,
       items: [
         { name: 'CSV Import', to: '/import', route: 'import' },
-        { name: 'Broker Sync', to: '/broker-sync', route: 'broker-sync', activeRoutes: ['settings-broker-sync'] }
+        { name: 'Broker Sync', to: '/broker-sync', route: 'broker-sync', activeRoutes: ['settings-broker-sync'] },
+        { name: 'Integrations', to: '/integrations', route: 'integrations' }
       ]
     },
     {
@@ -662,7 +699,12 @@ const toggleDarkMode = () => {
   uiPreferencesStore.notifyChanged('darkMode', isDark.value)
 }
 
-const updateLgScreen = () => {
+let lgMediaQuery = null
+const updateLgScreen = (event) => {
+  if (event && typeof event.matches === 'boolean') {
+    isLgScreen.value = event.matches
+    return
+  }
   isLgScreen.value = typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches
 }
 
@@ -687,13 +729,21 @@ onMounted(() => {
   if (isDark.value) {
     document.documentElement.classList.add('dark')
   }
-  updateLgScreen()
-  window.addEventListener('resize', updateLgScreen)
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    lgMediaQuery = window.matchMedia('(min-width: 1024px)')
+    isLgScreen.value = lgMediaQuery.matches
+    lgMediaQuery.addEventListener('change', updateLgScreen)
+  } else {
+    updateLgScreen()
+  }
   document.addEventListener('click', handleClickOutside)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', updateLgScreen)
+  if (lgMediaQuery) {
+    lgMediaQuery.removeEventListener('change', updateLgScreen)
+    lgMediaQuery = null
+  }
   document.removeEventListener('click', handleClickOutside)
 })
 </script>

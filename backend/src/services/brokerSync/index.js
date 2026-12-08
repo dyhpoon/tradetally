@@ -16,6 +16,7 @@ const webullService = require('./webullService');
 const trading212Service = require('./trading212Service');
 const oanda_service = require('./oandaService');
 const tradovateService = require('./tradovateService');
+const credentialBrokers = require('./credentialBrokers');
 const { getUserTimezone } = require('../../utils/timezone');
 const { publishInBackground } = require('../../events/domainEvents');
 
@@ -228,8 +229,16 @@ class BrokerSyncService {
           });
           break;
 
-        default:
-          throw new Error(`Unknown broker type: ${connection.brokerType}`);
+        default: {
+          const provider = credentialBrokers.getProvider(connection.brokerType);
+          if (!provider) {
+            throw new Error(credentialBrokers.isCredentialBroker(connection.brokerType)
+              ? `${connection.brokerType} sync is not available on this server`
+              : `Unknown broker type: ${connection.brokerType}`);
+          }
+          result = await provider.syncTrades(connection, { startDate, endDate, syncLogId: syncLog.id });
+          break;
+        }
       }
 
       if (connection.brokerType === 'ibkr' && connection.ibkr_trade_confirmation_query_id) {
@@ -240,6 +249,12 @@ class BrokerSyncService {
       const expiredClosed = await this.closeExpiredOptions(connection.userId);
       result.expiredClosed = expiredClosed;
 
+      // The user's own trades are in: drop any sample trades so example stock
+      // trades never sit beside them. Best-effort and never throws.
+      if (result.imported > 0) {
+        const SampleDataService = require('../sampleDataService');
+        await SampleDataService.removeAfterRealImport(connection.userId, { source: 'broker_sync' });
+      }
       // Update sync log with results
       await BrokerConnection.updateSyncLog(syncLog.id, 'completed', {
         tradesImported: result.imported + expiredClosed,

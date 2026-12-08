@@ -11,35 +11,83 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
   const bannerYear = ref(null)
   const isModalOpen = ref(false)
   const currentSlide = ref(0)
+  let bannerCheckedAt = 0
+  let bannerCheckInFlight = null
+  const BANNER_CHECK_TTL_MS = 5 * 60 * 1000
 
-  // Total number of slides
-  const totalSlides = computed(() => {
-    if (!wrappedData.value) return 0
-    // Base slides: intro, trades, pnl, winRate, topTrade, topSymbol, patterns, streaks, summary = 9
-    // Optional: YoY comparison (if has previous year), monthly progression = +2
-    let count = 9
-    if (wrappedData.value.comparison?.hasPreviousYear) {
-      count++
+  function hasDisciplineData(data) {
+    const d = data?.discipline
+    if (!d) return false
+    return (
+      (d.diaryEntries || 0) > 0 ||
+      (d.qualityGrades?.gradedTrades || 0) > 0 ||
+      (d.stopLossUsagePercent || 0) > 0 ||
+      (d.achievementsEarned || 0) > 0
+    )
+  }
+
+  // Ordered slide keys matching YearWrappedModal.vue
+  const slideKeys = computed(() => {
+    const data = wrappedData.value
+    if (!data) return []
+
+    const keys = [
+      'intro',
+      'totalTrades',
+      'totalPnL',
+      'winRate'
+    ]
+
+    if ((data.rMetrics?.tradesWithR || 0) > 0) {
+      keys.push('rMultiples')
     }
-    // Monthly progression always shown if there's data
-    if (wrappedData.value.monthlyBreakdown?.some(m => m.trades > 0)) {
-      count++
+
+    keys.push('topTrade', 'topSymbol', 'patterns')
+
+    if (hasDisciplineData(data)) {
+      keys.push('discipline')
     }
-    return count
+
+    keys.push('streaks')
+
+    if (data.comparison?.hasPreviousYear) {
+      keys.push('yoy')
+    }
+
+    if (data.monthlyBreakdown?.some(m => m.trades > 0)) {
+      keys.push('monthly')
+    }
+
+    keys.push('summary')
+    return keys
   })
 
-  // Check if banner should be shown
-  async function checkBannerStatus() {
-    try {
-      const response = await api.get('/year-wrapped/banner-status')
-      if (response.data.success) {
-        showBanner.value = response.data.data.show
-        bannerYear.value = response.data.data.year
-      }
-    } catch (err) {
-      console.warn('[YEAR_WRAPPED] Failed to check banner status:', err.message)
-      showBanner.value = false
+  const totalSlides = computed(() => slideKeys.value.length)
+
+  // Check if banner should be shown (cached 5 min + in-flight dedup)
+  async function checkBannerStatus({ force = false } = {}) {
+    if (!force && bannerCheckedAt > 0 && Date.now() - bannerCheckedAt < BANNER_CHECK_TTL_MS) {
+      return
     }
+    if (bannerCheckInFlight) return bannerCheckInFlight
+
+    bannerCheckInFlight = (async () => {
+      try {
+        const response = await api.get('/year-wrapped/banner-status')
+        if (response.data.success) {
+          showBanner.value = response.data.data.show
+          bannerYear.value = response.data.data.year
+        }
+        bannerCheckedAt = Date.now()
+      } catch (err) {
+        console.warn('[YEAR_WRAPPED] Failed to check banner status:', err.message)
+        showBanner.value = false
+      } finally {
+        bannerCheckInFlight = null
+      }
+    })()
+
+    return bannerCheckInFlight
   }
 
   // Fetch Year Wrapped data for a specific year
@@ -56,7 +104,7 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
       const response = await api[method](endpoint)
       if (response.data.success) {
         wrappedData.value = response.data.data
-        console.log('[YEAR_WRAPPED] Loaded data:', response.data.data)
+        currentSlide.value = 0
       }
     } catch (err) {
       console.error('[YEAR_WRAPPED] Failed to fetch data:', err)
@@ -66,17 +114,14 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
     }
   }
 
-  // Force regenerate Year Wrapped data (bypasses cache)
   async function regenerateYearWrapped(year) {
     return fetchYearWrapped(year, true)
   }
 
-  // Dismiss the banner for this session only (resets on logout/login)
   function dismissBannerForSession() {
     showBanner.value = false
   }
 
-  // Mark as viewed
   async function markAsViewed(year) {
     try {
       await api.post(`/year-wrapped/${year}/viewed`)
@@ -85,22 +130,18 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
     }
   }
 
-  // Open the modal
   function openModal() {
     currentSlide.value = 0
     isModalOpen.value = true
   }
 
-  // Close the modal
   function closeModal() {
     isModalOpen.value = false
-    // Mark as viewed when closing
     if (wrappedData.value?.year) {
       markAsViewed(wrappedData.value.year)
     }
   }
 
-  // Navigation
   function nextSlide() {
     if (currentSlide.value < totalSlides.value - 1) {
       currentSlide.value++
@@ -119,17 +160,17 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
     }
   }
 
-  // Reset state
   function reset() {
     wrappedData.value = null
     loading.value = false
     error.value = null
     currentSlide.value = 0
     isModalOpen.value = false
+    bannerCheckedAt = 0
+    bannerCheckInFlight = null
   }
 
   return {
-    // State
     wrappedData,
     loading,
     error,
@@ -137,9 +178,8 @@ export const useYearWrappedStore = defineStore('yearWrapped', () => {
     bannerYear,
     isModalOpen,
     currentSlide,
+    slideKeys,
     totalSlides,
-
-    // Actions
     checkBannerStatus,
     fetchYearWrapped,
     regenerateYearWrapped,

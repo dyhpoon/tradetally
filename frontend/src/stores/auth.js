@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import api from '@/services/api'
-import { setSessionAuthToken } from '@/services/api'
+import { setLoggedOut, setSessionAuthToken } from '@/services/api'
 import router from '@/router'
 import { useUiPreferencesStore } from '@/stores/uiPreferences'
 
@@ -51,6 +51,7 @@ export const useAuthStore = defineStore('auth', () => {
   function markAuthenticated(sessionToken = null) {
     const normalizedToken = sessionToken || 'cookie-session'
     token.value = normalizedToken
+    setLoggedOut(false)
     setSessionAuthToken(normalizedToken === 'cookie-session' ? null : normalizedToken)
   }
 
@@ -163,6 +164,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout() {
+    setLoggedOut(true)
     try {
       await api.post('/auth/logout')
     } catch (err) {
@@ -220,11 +222,17 @@ export const useAuthStore = defineStore('auth', () => {
       }
       markAuthenticated(token.value)
 
-      // Hydrate cross-device UI preferences from the server. Awaited so any
-      // component that mounts after this point (NavBar, view filters, etc.)
-      // reads the freshly-synced localStorage values.
+      // Hydrate cross-device UI preferences from the /auth/me settings payload
+      // directly when present so app boot/login doesn't pay a second sequential
+      // GET /settings round-trip. Falls back to GET /settings only if absent.
       try {
-        await useUiPreferencesStore().init()
+        const preloadedUiPrefs =
+          settings.ui_preferences !== undefined
+            ? settings.ui_preferences
+            : settings.uiPreferences !== undefined
+              ? settings.uiPreferences
+              : undefined
+        await useUiPreferencesStore().init(preloadedUiPrefs)
       } catch (prefsErr) {
         console.warn('[AUTH] UI preference hydration failed:', prefsErr?.message)
       }

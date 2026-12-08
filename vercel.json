@@ -78,6 +78,12 @@
       }
     },
     {
+      "source": "/oauth/authorize",
+      "destination": {
+        "service": "web"
+      }
+    },
+    {
       "source": "/oauth/:path*",
       "destination": {
         "service": "api"
