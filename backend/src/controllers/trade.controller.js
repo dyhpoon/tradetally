@@ -16,7 +16,7 @@ const AnalyticsCache = require('../services/analyticsCache');
 const { close_expired_options } = require('../services/expiredOptionService');
 const { computeUnrealized } = require('../services/openPositionPricing');
 const { hasOwnQuote, quoteSymbol } = require('../utils/ownQuote');
-const { remaining_quantity } = require('../services/pnlEngine');
+const { remaining_quantity, dailyStockPnl } = require('../services/pnlEngine');
 const splitTrade = require('../services/tradeSplitService');
 const { convertForDisplay } = require('../utils/displayCurrency');
 const { computePerformanceScore } = require('../utils/performanceScore');
@@ -3031,6 +3031,7 @@ const tradeController = {
       // (issue #339) so the logic is unit-testable. Every surviving position
       // carries a stable position_key.
       const positionMap = groupTradesIntoPositions(openTrades);
+      const isEquity = position => position.instrumentType === 'stock' || position.instrumentType === 'etf';
 
       // If skipQuotes is requested, return positions immediately without Finnhub calls
       if (skipQuotes === 'true') {
@@ -3038,7 +3039,8 @@ const tradeController = {
           if (position.instrumentType === 'option') {
             return { ...position, currentPrice: null, currentValue: null, unrealizedPnL: null, unrealizedPnLPercent: null, requires_manual_price: true, quotePending: true };
           }
-          return { ...position, currentPrice: null, currentValue: null, unrealizedPnL: null, unrealizedPnLPercent: null, quotePending: true };
+          return { ...position, currentPrice: null, currentValue: null, unrealizedPnL: null, unrealizedPnLPercent: null,
+            ...(isEquity(position) && { dailyPnL: null, quoteTime: null }), quotePending: true };
         });
         console.log('[PERF] getOpenPositionsWithQuotes total time:', Date.now() - requestStartedAt, 'ms');
         return res.json({
@@ -3091,65 +3093,30 @@ const tradeController = {
       };
 
       const fetchStockQuotesTask = async () => {
-        if (symbols.length > 0 && finnhub.isConfigured()) {
-          try {
-            // Try cached prices from price_monitoring first, fallback to Finnhub for uncached
-            const cacheResult = await timeAsyncOperation('openPositions.priceMonitoringCacheLookup', () => db.query(
-              `SELECT symbol, current_price, previous_price, price_change, percent_change,
-                      high_of_day, low_of_day, open_price
-               FROM price_monitoring
-               WHERE symbol = ANY($1)
-                 AND last_updated > NOW() - INTERVAL '2 minutes'`,
-              [symbols]
-            ));
-
-            for (const row of cacheResult.rows) {
-              quotes[row.symbol] = {
-                c: parseFloat(row.current_price),
-                pc: parseFloat(row.previous_price) || 0,
-                d: parseFloat(row.price_change) || 0,
-                dp: parseFloat(row.percent_change) || 0,
-                h: row.high_of_day ? parseFloat(row.high_of_day) : null,
-                l: row.low_of_day ? parseFloat(row.low_of_day) : null,
-                o: row.open_price ? parseFloat(row.open_price) : null
-              };
+        if (!symbols.length || !finnhub.isConfigured()) return;
+        try {
+          const freshQuotes = await timeAsyncOperation('openPositions.finnhubQuoteFetch', () => withTimeout(
+            finnhub.getBatchQuotes(symbols, {
+              source: 'open_positions',
+              priority: 0,
+              userId: req.user.id,
+              maxQueueWaitMs: OPEN_POSITIONS_FINNHUB_TIMEOUT_MS
+            }),
+            OPEN_POSITIONS_FINNHUB_TIMEOUT_MS,
+            'Open positions Finnhub quote fetch'
+          ));
+          Object.assign(quotes, freshQuotes);
+          for (const [symbol, failure] of Object.entries(freshQuotes?._failures || {})) {
+            if (failure?.code === 'FINNHUB_SCHEDULER_TIMEOUT' || failure?.code === 'FINNHUB_SCHEDULER_SKIPPED') {
+              pendingStockSymbols.add(symbol);
             }
-
-            const uncachedSymbols = symbols.filter(s => !quotes[s]);
-
-            // Fallback to Finnhub for any uncached symbols
-            if (uncachedSymbols.length > 0) {
-              try {
-                const freshQuotes = await timeAsyncOperation('openPositions.finnhubQuoteFetch', () => withTimeout(
-                  finnhub.getBatchQuotes(uncachedSymbols, {
-                    source: 'open_positions',
-                    priority: 0,
-                    userId: req.user.id,
-                    maxQueueWaitMs: OPEN_POSITIONS_FINNHUB_TIMEOUT_MS
-                  }),
-                  OPEN_POSITIONS_FINNHUB_TIMEOUT_MS,
-                  'Open positions Finnhub quote fetch'
-                ));
-                Object.assign(quotes, freshQuotes);
-                const quoteFailures = freshQuotes?._failures || {};
-                for (const [symbol, failure] of Object.entries(quoteFailures)) {
-                  if (failure?.code === 'FINNHUB_SCHEDULER_TIMEOUT' || failure?.code === 'FINNHUB_SCHEDULER_SKIPPED') {
-                    pendingStockSymbols.add(symbol);
-                  }
-                }
-              } catch (quoteError) {
-                if (quoteError.code === 'ETIMEOUT') {
-                  pendingStockSymbols = new Set(uncachedSymbols);
-                } else {
-                  console.error('Failed to get stock quotes:', quoteError.message);
-                }
-              }
-            }
-          } catch (quoteError) {
+          }
+        } catch (quoteError) {
+          if (quoteError.code === 'ETIMEOUT') {
+            pendingStockSymbols = new Set(symbols);
+          } else {
             console.error('Failed to get stock quotes:', quoteError.message);
           }
-        } else if (symbols.length > 0) {
-          console.log('Finnhub not configured, skipping stock quotes');
         }
       };
 
@@ -3239,6 +3206,27 @@ const tradeController = {
         );
       }
 
+      // Monitoring stores the previous tick, not the previous session close.
+      // Its last price can still value a position when provider quotes fail.
+      const missing = symbols.filter(symbol => !quotes[symbol] &&
+        !stockPositions.some(p => p.symbol === symbol && convertedQuotesByPosition[p.position_key]));
+      if (missing.length && finnhub.isConfigured()) {
+        try {
+          const cached = await timeAsyncOperation('openPositions.priceMonitoringCacheLookup', () => db.query(
+            `SELECT symbol, current_price FROM price_monitoring
+             WHERE symbol = ANY($1) AND last_updated > NOW() - INTERVAL '2 minutes'`,
+            [missing]
+          ));
+          for (const row of cached.rows) {
+            if (Number(row.current_price) > 0) {
+              quotes[row.symbol] = { c: Number(row.current_price), pc: null, d: null, dp: null };
+            }
+          }
+        } catch (error) {
+          console.warn('Failed to get cached prices:', error.message);
+        }
+      }
+
       // Enhance positions with real-time data
       const enhancedPositions = Object.entries(positionMap).map(([posKey, position]) => {
         // Options: use Alpaca quotes keyed by position key
@@ -3294,6 +3282,9 @@ const tradeController = {
             : currentValue - position.totalCost;
           const unrealizedPnLPercent = position.totalCost > 0 ? (unrealizedPnL / position.totalCost) * 100 : null;
 
+          const timestamp = new Date(quote.t * 1000);
+          const quoteTime = !quote.timestampIsReceipt && quote.t > 0 && Number.isFinite(timestamp.getTime())
+            ? timestamp.toISOString() : null;
           return {
             ...position,
             currentPrice,
@@ -3306,7 +3297,8 @@ const tradeController = {
             low: quote.l,
             open: quote.o,
             previousClose: quote.pc,
-            quoteTime: new Date().toISOString()
+            ...(isEquity(position) && { dailyPnL: dailyStockPnl(position, quote, quoteTime) }),
+            quoteTime
           };
         } else {
           return {
@@ -3315,6 +3307,7 @@ const tradeController = {
             currentValue: null,
             unrealizedPnL: null,
             unrealizedPnLPercent: null,
+            ...(isEquity(position) && { dailyPnL: null, quoteTime: null }),
             quotePending: pendingStockSymbols.has(position.symbol),
             error: pendingStockSymbols.has(position.symbol) ? null : `No quote available for ${position.symbol}`
           };

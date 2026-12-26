@@ -130,6 +130,11 @@ describe('FMP market data client', () => {
     }
   });
 
+  test('distinguishes receipt time from a market timestamp', () => {
+    const fmp = require('../../src/utils/fmpClient');
+    expect(fmp.normalizeQuote({ price: 12, previousClose: 11 }).timestampIsReceipt).toBe(true);
+  });
+
   test('normalizes quotes to Finnhub-compatible fields', async () => {
     const fmp = require('../../src/utils/fmpClient');
 
@@ -143,7 +148,8 @@ describe('FMP market data client', () => {
       h: 201,
       l: 197,
       o: 199,
-      t: 1710000000
+      t: 1710000000,
+      timestampIsReceipt: false
     });
   });
 

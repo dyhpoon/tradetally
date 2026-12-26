@@ -222,7 +222,9 @@ describe('Yahoo Finance quotes', () => {
   test('shapes the quote like the Finnhub one the callers already consume', async () => {
     axios.get.mockResolvedValue(quoteResponse({
       regularMarketPrice: 100,
-      chartPreviousClose: 80,
+      previousClose: 80,
+      regularMarketTime: 1765809000,
+      exchangeTimezoneName: 'Europe/Berlin',
       currency: 'EUR',
       regularMarketDayHigh: 110,
       regularMarketDayLow: 90
@@ -236,6 +238,8 @@ describe('Yahoo Finance quotes', () => {
     expect(quote.dp).toBeCloseTo(25, 2);
     expect(quote.currency).toBe('EUR');
     expect(quote.source).toBe('yahoo');
+    expect(quote.t).toBe(1765809000);
+    expect(quote.exchangeTimezoneName).toBe('Europe/Berlin');
   });
 
   test('measures the day change from the previous session, not the start of the range', async () => {
@@ -269,10 +273,14 @@ describe('Yahoo Finance quotes', () => {
 
   test.each([
     ['latest bar missing', [90, 96], {}, 96],
-    ['missing prior close', [90, null, 100], {}, 90],
+    ['missing prior close', [90, null, 100], {}, null],
+    ['invalid prior close', [90, 0, 100], {}, null],
+    ['invalid metadata but valid prior bar', [90, 96, 100], { previousClose: 0 }, 96],
     ['explicit previous close', [90, 96, 100], { previousClose: 97 }, 97],
-    ['missing trade time', [90, 96, 100], { regularMarketTime: null }, 96],
-    ['only current bar', [100], {}, 80],
+    ['missing trade time', [90, 96, 100], { regularMarketTime: null }, null],
+    ['only current bar', [100], {}, null],
+    ['exchange timezone without offset', [90, 96, 100], { gmtoffset: null, exchangeTimezoneName: 'Australia/Sydney' }, 96],
+    ['unrecognised timezone with valid offset', [90, 96, 100], { exchangeTimezoneName: 'Bad/Zone' }, 96],
     ['future placeholder', [90, 96, 100, null], {}, 96]
   ])('selects the previous session close with %s', async (_, close, overrides, expected) => {
     // Sydney opens the preceding UTC evening during daylight saving.
@@ -292,11 +300,26 @@ describe('Yahoo Finance quotes', () => {
 
     const quote = await yahooFinance.getQuote('BHP.AX');
     expect(quote.pc).toBe(expected);
-    expect(quote.d).toBe(100 - expected);
+    expect(quote.d).toBe(expected === null ? null : 100 - expected);
+    if (expected === null) expect(quote.dp).toBeNull();
   });
 
-  test('returns null rather than a bogus quote when there is no price', async () => {
-    axios.get.mockResolvedValue(quoteResponse({ currency: 'EUR' }));
+  test('compares trading sessions across a holiday even if the market is closed', async () => {
+    const t = Date.parse('2025-05-27T20:00:00Z') / 1000;
+    const response = quoteResponse({
+      regularMarketPrice: 38, regularMarketTime: t, exchangeTimezoneName: 'America/New_York',
+      chartPreviousClose: 50
+    });
+    const result = response.data.chart.result[0];
+    result.timestamp = [Date.parse('2025-05-23T13:30:00Z') / 1000, t - 3600];
+    result.indicators.quote[0].close = [40, 38];
+    axios.get.mockResolvedValue(response);
+
+    expect(await yahooFinance.getQuote('TEST')).toMatchObject({ pc: 40, d: -2, dp: -5, t });
+  });
+
+  test.each([undefined, 0, -1, true, 'invalid'])('rejects an invalid market price of %s', async regularMarketPrice => {
+    axios.get.mockResolvedValue(quoteResponse({ currency: 'EUR', regularMarketPrice }));
     expect(await yahooFinance.getQuote('EXCO.DE')).toBeNull();
   });
 
@@ -311,10 +334,9 @@ describe('Yahoo Finance quotes', () => {
     expect(axios.get.mock.calls[0][0]).toContain(encodeURIComponent('^SPX'));
   });
 
-  test('does not divide by a zero previous close', async () => {
-    axios.get.mockResolvedValue(quoteResponse({ regularMarketPrice: 12, chartPreviousClose: 0 }));
+  test('keeps a usable price without inventing a timestamp, a prior close or a flat return', async () => {
+    axios.get.mockResolvedValue(quoteResponse({ regularMarketPrice: 12, previousClose: 0, chartPreviousClose: 20 }));
     const quote = await yahooFinance.getQuote('NEWLISTING');
-    expect(quote.dp).toBe(0);
-    expect(Number.isFinite(quote.dp)).toBe(true);
+    expect(quote).toMatchObject({ c: 12, pc: null, d: null, dp: null, t: null, exchangeTimezoneName: null });
   });
 });

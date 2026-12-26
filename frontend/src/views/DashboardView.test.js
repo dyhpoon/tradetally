@@ -783,6 +783,53 @@ describe('DashboardView loading and advanced filter wiring', () => {
       expect(wrapper.text()).toContain('No 52-week data')
     })
 
+    it('shows the quoted session on both layouts and converts only available daily P&L', async () => {
+      const quoteTime = '2025-05-14T20:00:00Z'
+      const positions = [
+        { ...position('XYZ', 500, 52), currency: 'EUR', fx_rate: 1.2, dayChange: 1, dailyPnL: 6, quoteTime },
+        { ...position('ABC', 300, 31), dayChange: 2, dailyPnL: null, quoteTime: null }
+      ]
+      apiMock.get.mockImplementation(url => url === '/trades/open-positions-quotes'
+        ? Promise.resolve({ data: { account_currency: 'USD', positions } })
+        : defaultGetImplementation(url))
+      wrapper = await mountDashboard()
+
+      expect(wrapper.vm.total_daily_pnl).toBeCloseTo(7.2)
+      expect(wrapper.text()).toContain('Daily P&L (partial)')
+      expect(wrapper.text()).toContain('Partial')
+      expect(wrapper.text()).toContain('before fees')
+      const times = wrapper.findAll(`time[datetime="${quoteTime}"]`)
+      expect(times).toHaveLength(2)
+      for (const time of times) expect(time.text()).toContain('20:00')
+    })
+
+    it('keeps a cached price without reusing daily P&L while waiting for a fresh quote', async () => {
+      const cached = { ...position('XYZ', 500, 52), dayChange: 1, dayChangePercent: 2, dailyPnL: 6 }
+      let resolveFast, resolveQuotes
+      apiMock.get.mockImplementation((url, config) => {
+        if (url !== '/trades/open-positions-quotes') return defaultGetImplementation(url)
+        if (config.params.skipQuotes) return new Promise(resolve => { resolveFast = resolve })
+        return new Promise(resolve => { resolveQuotes = resolve })
+      })
+      sessionStorage.setItem('dashboard_open_positions_v2_all', JSON.stringify([cached]))
+      wrapper = await mountDashboard()
+      expect(wrapper.vm.openTrades[0].currentPrice).toBe(52)
+      expect(wrapper.vm.total_daily_pnl).toBeNull()
+
+      resolveFast({ data: { positions: [position('XYZ', 500, null)] } })
+      await flushPromises()
+      expect(wrapper.vm.openTrades[0].currentPrice).toBe(52)
+      expect(wrapper.vm.openTrades[0].dayChangePercent).toBeNull()
+      expect(wrapper.vm.total_daily_pnl).toBeNull()
+
+      resolveQuotes({ data: { positions: [{ ...cached, dailyPnL: 4, quoteTime: '2025-05-15T20:00:00Z' }] } })
+      await flushPromises()
+      expect(wrapper.vm.total_daily_pnl).toBe(4)
+      apiMock.get.mockRejectedValueOnce(new Error('Quote fetch failed'))
+      await wrapper.vm.fetchOpenTrades({ fastFirst: false })
+      expect(wrapper.vm.total_daily_pnl).toBeNull()
+    })
+
     it('leaves the cost of unpriced positions out of the total return', async () => {
       const positions = [position('NVDA', 1000, 110), position('VOO', 9000, null)]
       apiMock.get.mockImplementation(url => (

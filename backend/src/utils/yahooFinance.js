@@ -1,5 +1,6 @@
 const axios = require('axios');
 const cache = require('./cache');
+const { getDateFormatter } = require('./dateFormatter');
 const { getFuturesPointValue, getFuturesTickSize } = require('./futuresUtils');
 const { version: APP_VERSION } = require('../../package.json');
 const { toYahooForexSymbol } = require('./forexSymbols');
@@ -73,27 +74,28 @@ function asNumber(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-// chartPreviousClose is the close before the first bar of the requested range,
-// so on a 5d daily chart it is five sessions old. The previous session's close
-// is the last daily close before the bar holding the latest regular trade.
-function previousSessionClose(result) {
+function positiveNumber(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const number = asNumber(value);
+  return number > 0 ? number : null;
+}
+
+// chartPreviousClose predates the entire 5d chart. Use only the immediately
+// preceding session, even if its bar has no close or today's bar isn't in yet.
+function previousSessionClose(result, marketTime, formatter) {
   const timestamps = Array.isArray(result?.timestamp) ? result.timestamp : [];
   const closes = result?.indicators?.quote?.[0]?.close;
-  if (!Array.isArray(closes)) return null;
+  if (!marketTime || !Array.isArray(closes)) return null;
 
-  const marketTime = asNumber(result?.meta?.regularMarketTime);
-  // The latest trade can arrive before its daily bar. Compare exchange
-  // dates so that yesterday's bar is still eligible in that window.
   const offset = asNumber(result?.meta?.gmtoffset) ?? 0;
-  const tradingDay = seconds => Math.floor((seconds + offset) / 86400);
-  const lastIndex = timestamps.length - 1;
-  const firstCandidate = marketTime === null ? lastIndex - 1 : lastIndex;
-  for (let index = firstCandidate; index >= 0; index--) {
-    const timestamp = asNumber(timestamps[index]);
-    if (timestamp === null) continue;
-    if (marketTime !== null && tradingDay(timestamp) >= tradingDay(marketTime)) continue;
-    const close = asNumber(closes[index]);
-    if (close !== null) return close;
+  const tradingDay = seconds => formatter
+    ? formatter.format(seconds * 1000)
+    : Math.floor((seconds + offset) / 86400);
+  const session = tradingDay(marketTime);
+  for (let index = timestamps.length - 1; index >= 0; index--) {
+    const timestamp = positiveNumber(timestamps[index]);
+    if (!timestamp) return null;
+    if (timestamp < marketTime && tradingDay(timestamp) !== session) return positiveNumber(closes[index]);
   }
   return null;
 }
@@ -441,18 +443,29 @@ class YahooFinanceClient {
 
       const result = response.data?.chart?.result?.[0];
       const meta = result?.meta;
-      const current = asNumber(meta?.regularMarketPrice);
+      const current = positiveNumber(meta?.regularMarketPrice);
       if (current === null) return null;
 
-      const previousClose = asNumber(meta?.previousClose) ?? previousSessionClose(result)
-        ?? asNumber(meta?.chartPreviousClose) ?? 0;
-      const change = previousClose ? current - previousClose : 0;
+      const marketTime = positiveNumber(meta.regularMarketTime);
+      let formatter;
+      if (meta.exchangeTimezoneName) {
+        try {
+          formatter = getDateFormatter(meta.exchangeTimezoneName);
+        } catch {
+          // An unrecognised exchange timezone can still have a valid UTC offset.
+        }
+      }
+      const previousClose = positiveNumber(meta.previousClose)
+        ?? previousSessionClose(result, marketTime, formatter);
+      const change = previousClose === null ? null : current - previousClose;
 
       const quote = {
         c: current,
         pc: previousClose,
         d: change,
-        dp: previousClose ? (change / previousClose) * 100 : 0,
+        dp: previousClose === null ? null : (change / previousClose) * 100,
+        t: marketTime,
+        exchangeTimezoneName: formatter ? meta.exchangeTimezoneName : null,
         h: asNumber(meta?.regularMarketDayHigh),
         l: asNumber(meta?.regularMarketDayLow),
         o: null,

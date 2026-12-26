@@ -205,6 +205,58 @@ function remaining_quantity(trade) {
   return has_entry ? Math.max(0, balance) : fallback;
 }
 
+// Gross mark-to-market for the open trades in one stock position. Adjust the
+// ending balance for session fills so only overnight shares earn the full move.
+function dailyStockPnl(position, quote, quoteTime) {
+  const current = parseNumeric(quote.c);
+  const previous = parseNumeric(quote.pc);
+  if (!(current > 0 && previous > 0) || !quoteTime) return null;
+  const zone = quote.exchangeTimezoneName || (/\.HK$/i.test(position.symbol) ? 'Asia/Hong_Kong' : 'America/New_York');
+  const session = dateInTimezone(quoteTime, zone);
+  const asOf = Date.parse(quoteTime);
+  const signedQuantity = position.side === 'short' ? -position.totalQuantity : position.totalQuantity;
+  let pnl = signedQuantity * (current - previous);
+
+  function applyFill(time, price, size) {
+    const day = dateInTimezone(time, zone);
+    // Provider timestamps are in whole seconds, fills can include milliseconds.
+    if (!day || day > session || (!ISO_DATE.test(time) && Date.parse(time) >= asOf + 1000)) return false;
+    if (day < session) return true;
+    if (!(price > 0) || !size) return false;
+    pnl += size * (previous - price);
+    return true;
+  }
+
+  for (const trade of position.trades) {
+    const sign = trade.side === 'short' ? -1 : 1;
+    if (!trade.executions?.length) {
+      if (!applyFill(trade.entry_time || trade.trade_date, parseNumeric(trade.entry_price),
+        sign * Math.abs(normalizePositionQuantity(trade.quantity)))) return null;
+      continue;
+    }
+    for (const fill of trade.executions) {
+      if (!fill) return null;
+      const size = Math.abs(normalizePositionQuantity(fill.quantity));
+      const action = deriveAction(fill, trade.side);
+      const entry = fill.entry_price ?? fill.entryPrice;
+      const exit = fill.exit_price ?? fill.exitPrice;
+      // Grouped legs can contain both sides. A directional partial exit can
+      // also carry entry details, but represents only its own fill.
+      if (entry != null && !/\b(buy|bot|sell|sold|sld|cover)\b/.test(action)) {
+        if (!applyFill(fill.entry_time || fill.entryTime, parseNumeric(entry), sign * size)) return null;
+        if (exit != null && exit !== '' &&
+          !applyFill(fill.exit_time || fill.exitTime, parseNumeric(exit), -sign * size)) return null;
+      } else {
+        const opening = isOpeningFill(action, trade.side);
+        if (!isBuyAction(action) && !isSellAction(action) && action !== 'cover' && exit == null) return null;
+        if (!applyFill(getExecutionTimestamp(fill, opening), getExecutionPrice(fill, opening),
+          (opening ? sign : -sign) * size)) return null;
+      }
+    }
+  }
+  return pnl;
+}
+
 // Both aggregation paths already track the entry notional in price units.
 // Scale it once, including for a partial close, and retain net fees in P&L.
 function computePnlPercent(pnl, entry_notional, multiplier) {
@@ -664,6 +716,7 @@ module.exports = {
   partitionClosedFills,
   closingFills,
   remaining_quantity,
+  dailyStockPnl,
   computeTradePnl,
   multiplierFor,
   dateInTimezone,

@@ -1,4 +1,64 @@
-const { computeTradePnl } = require('../../src/services/pnlEngine');
+const { computeTradePnl, dailyStockPnl } = require('../../src/services/pnlEngine');
+
+describe('dailyStockPnl', () => {
+  const quote = { c: 28, pc: 30 };
+  const asOf = '2026-03-09T20:00:00Z';
+  const yesterday = '2026-03-06T20:00:00Z';
+  const today = '2026-03-09T15:30:00Z';
+  const stock = (side, totalQuantity, executions) => ({
+    side, totalQuantity, trades: [{ side, executions }]
+  });
+
+  test('only carried shares get the full session move, even after a weekend and DST', () => {
+    const position = stock('long', 12, [
+      { datetime: yesterday, action: 'buy', price: 25, quantity: 10 },
+      { datetime: today, action: 'buy', price: 27, quantity: 2, commission: 1 }
+    ]);
+    expect(dailyStockPnl(position, quote, asOf)).toBe(-18);
+  });
+
+  test('credits a partial sale at its execution price exactly once', () => {
+    const position = stock('long', 6, [
+      { datetime: yesterday, action: 'buy', price: 25, quantity: 10 },
+      { entryTime: yesterday, entryPrice: 25, exitTime: today, exitPrice: 31, action: 'sell', quantity: 4 }
+    ]);
+    expect(dailyStockPnl(position, quote, asOf)).toBe(-8);
+  });
+
+  test('short covers and new sales have opposite cash flows', () => {
+    const position = stock('short', 9, [
+      { datetime: yesterday, action: 'sell', price: 29, quantity: 10 },
+      { datetime: today, action: 'cover', price: 29, quantity: 3 },
+      { datetime: today, action: 'sell', price: 26, quantity: 2 }
+    ]);
+    expect(dailyStockPnl(position, quote, asOf)).toBe(13);
+  });
+
+  test('combines grouped round trips and manual trades on the same symbol', () => {
+    const position = stock('short', 2.5, [
+      { entry_time: yesterday, entry_price: 25, exit_time: today, exit_price: 27, quantity: 1 },
+      { entry_time: yesterday, entry_price: 25, quantity: 2 }
+    ]);
+    position.trades.push({ side: 'short', quantity: '0.5', entry_price: '26', trade_date: '2026-03-09' });
+    expect(dailyStockPnl(position, quote, asOf)).toBe(6);
+  });
+
+  test('uses the exchange date for a new position and for overnight shares', () => {
+    const position = stock('long', 2, [{ datetime: '2026-03-09T01:00:00Z', action: 'buy', price: 27, quantity: 2 }]);
+    expect(dailyStockPnl(position, { ...quote, exchangeTimezoneName: 'Asia/Hong_Kong' }, '2026-03-09T08:00:00Z')).toBe(2);
+    expect(dailyStockPnl(position, quote, asOf)).toBe(-4);
+  });
+
+  test('a stale quote, unknown price, or missing time never fabricates a result', () => {
+    const position = stock('long', 1, [{ datetime: today, action: 'buy', price: 25, quantity: 1 }]);
+    expect(dailyStockPnl(position, quote, yesterday)).toBeNull();
+    expect(dailyStockPnl(position, quote, '2026-03-09T14:00:00Z')).toBeNull();
+    expect(dailyStockPnl(position, quote, null)).toBeNull();
+    expect(dailyStockPnl(position, { c: 28, pc: null }, asOf)).toBeNull();
+    position.trades[0].executions[0].datetime = null;
+    expect(dailyStockPnl(position, quote, asOf)).toBeNull();
+  });
+});
 
 function nearly(actual, expected, tol = 0.001) {
   expect(actual).toBeGreaterThanOrEqual(expected - tol);

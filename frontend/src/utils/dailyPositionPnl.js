@@ -1,6 +1,11 @@
-// Daily mark-to-market movement of current holdings since the previous close.
 export function daily_position_pnl(position) {
-  if (position.requires_manual_price) return null
+  if (position.requires_manual_price || position.quotePending || position.currentPrice === null) return null
+  // The server accounts for intraday fills. An explicit null means it couldn't price the session.
+  if (Object.hasOwn(position, 'dailyPnL')) {
+    return position.quoteTime !== null && Number.isFinite(position.dailyPnL) ? position.dailyPnL : null
+  }
+
+  // Legacy responses and derivatives supply only the quote's change.
   const change = position.day_change ?? position.dayChange
   const quantity = position.total_quantity ?? position.totalQuantity
   const instrument = position.instrument_type ?? position.instrumentType

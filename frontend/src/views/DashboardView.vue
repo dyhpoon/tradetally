@@ -661,6 +661,9 @@
                       </span>
                     </div>
                   </div>
+                  <p class="mb-3 text-xs text-gray-500 dark:text-gray-400">
+                    Daily P&amp;L covers the latest quoted trading session, before fees. Stock quote times in {{ userTimezone }}.
+                  </p>
                   <!-- Mobile Card View -->
                   <div class="block lg:hidden space-y-3">
             <div v-for="position in displayedOpenTrades" :key="getOpenPositionKey(position)" class="table-card-item">
@@ -760,9 +763,15 @@
                     </template>
                   </span>
                 </div>
+                <div v-if="position.currentPrice != null && position.dailyPnL !== undefined && position.quoteTime" class="table-card-row">
+                  <span class="table-card-label">Quote time</span>
+                  <time :datetime="position.quoteTime" class="text-xs text-gray-500 dark:text-gray-400 sm:text-right">
+                    {{ formatQuoteTime(position.quoteTime) }}
+                  </time>
+                </div>
               </div>
 
-              <div class="table-card-row mb-3" title="Price change since previous close × current holdings">
+              <div class="table-card-row mb-3">
                 <span class="table-card-label">Daily P&amp;L</span>
                 <span v-if="daily_position_pnl(position) !== null" class="table-card-value" :class="pnlClass(daily_position_pnl(position))">
                   {{ formatSignedPositionAmount(daily_position_pnl(position), position) }}
@@ -863,7 +872,7 @@
                   <th v-if="open_positions_view === 'basic'" class="px-3 py-2 text-right table-th">Cost</th>
                   <th class="px-3 py-2 text-right table-th">Value</th>
                   <th class="px-3 py-2 text-right table-th">Unrealized P&amp;L</th>
-                  <th class="px-3 py-2 text-right table-th" title="Price change since previous close × current holdings">Daily P&amp;L</th>
+                  <th class="px-3 py-2 text-right table-th">Daily P&amp;L</th>
                   <th v-if="open_positions_view !== 'basic'" class="px-3 py-2 pl-6 text-left table-th">
                     {{ open_positions_view === 'range' ? '52-week range' : 'Stop → Target' }}
                   </th>
@@ -937,9 +946,12 @@
                           {{ formatPositionPrice(position.currentPrice, position) }}
                           <div v-if="position.dayChangePercent !== undefined && position.dayChangePercent !== null" class="text-xs" :class="[
                             pnlClass(position.dayChangePercent)
-                          ]" :title="position.dayChange !== undefined ? formatSignedPositionCurrency(position.dayChange, position) + ' today' : undefined">
+                          ]" :title="position.dayChange != null ? formatSignedPositionCurrency(position.dayChange, position) + ' since previous close' : undefined">
                             {{ formatDecimal(position.dayChangePercent, { digits: 1, showSign: true }) }}%
                           </div>
+                          <time v-if="position.dailyPnL !== undefined && position.quoteTime" :datetime="position.quoteTime" class="block text-xs text-gray-500 dark:text-gray-400">
+                            {{ formatQuoteTime(position.quoteTime) }}
+                          </time>
                           <div v-if="position.quoteSource === 'alpaca'" class="text-xs text-gray-500 dark:text-gray-400">via Alpaca</div>
                         </div>
                         <span v-else class="text-xs text-gray-500 dark:text-gray-400">-</span>
@@ -1738,7 +1750,7 @@ const { showError } = useNotification()
 
 const authStore = useAuthStore()
 const { isProUser, showProLock } = useProAccess()
-const { formatTime: formatTimeTz } = useUserTimezone()
+const { formatTime: formatTimeTz, formatDateTime: formatQuoteTime, userTimezone } = useUserTimezone()
 const { formatCurrency, currencySymbol, currencyCode, formatSignedCurrency } = useCurrencyFormatter()
 const { selectedAccount, selectedAccountLabel } = useGlobalAccountFilter()
 const yearWrappedStore = useYearWrappedStore()
@@ -3095,7 +3107,14 @@ async function fetchBillingAndSubscription() {
 }
 
 function getOpenPositionsCacheKey() {
-  return 'dashboard_open_positions_' + (selectedAccount.value || 'all')
+  return 'dashboard_open_positions_v2_' + (selectedAccount.value || 'all')
+}
+
+// A cached price can still value a position, but its session and fills may have changed.
+function withoutDailyQuote(position) {
+  const unquoted = { ...position, dayChange: null, dayChangePercent: null, previousClose: null }
+  if (position.dailyPnL !== undefined) unquoted.dailyPnL = null
+  return unquoted
 }
 
 function loadCachedOpenPositions() {
@@ -3108,7 +3127,7 @@ function loadCachedOpenPositions() {
         sessionStorage.removeItem(key)
         return false
       }
-      openTrades.value = data
+      openTrades.value = data.map(withoutDailyQuote)
       quotesLoading.value = false
       console.log(`Restored ${data.length} cached open positions`)
       return true
@@ -3157,12 +3176,9 @@ function preserveExistingQuoteData(positions) {
   const existingByKey = new Map(openTrades.value.map(position => [getOpenPositionKey(position), position]))
   const quoteFields = [
     'currentPrice',
-    'dayChange',
-    'dayChangePercent',
     'high',
     'low',
     'open',
-    'previousClose',
     'quoteSource',
     'bid',
     'ask',
@@ -3170,12 +3186,12 @@ function preserveExistingQuoteData(positions) {
   ]
 
   return positions.map(position => {
-    if (position.currentPrice !== null && position.currentPrice !== undefined) return position
+    const merged = withoutDailyQuote(position)
+    if (position.currentPrice !== null && position.currentPrice !== undefined) return merged
 
     const existing = existingByKey.get(getOpenPositionKey(position))
-    if (!existing || existing.currentPrice === null || existing.currentPrice === undefined) return position
+    if (!existing || existing.currentPrice === null || existing.currentPrice === undefined) return merged
 
-    const merged = { ...position }
     quoteFields.forEach(field => {
       if (existing[field] !== undefined) merged[field] = existing[field]
     })
@@ -3283,7 +3299,7 @@ async function refreshPositionQuotes(requestId, fastRequestSucceeded) {
     applyOpenPositions(response.data, response.data.positions)
   } catch (error) {
     console.error('Failed to fetch open trades:', error)
-    // Keep existing positions on refresh failure - don't wipe what we have
+    if (requestId === openPositionsRequestId) openTrades.value = openTrades.value.map(withoutDailyQuote)
   } finally {
     if (requestId === openPositionsRequestId) {
       quotesLoading.value = false

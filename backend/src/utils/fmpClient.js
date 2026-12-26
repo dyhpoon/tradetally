@@ -170,7 +170,7 @@ class FmpClient {
     const previousClose = asNumber(row.previousClose ?? row.previous_close ?? row.pc);
     const change = asNumber(row.change ?? row.d ?? (current !== null && previousClose !== null ? current - previousClose : null));
     const changePercent = asNumber(row.changesPercentage ?? row.changePercentage ?? row.dp);
-    const timestamp = asNumber(row.timestamp ?? row.t) || Math.floor(Date.now() / 1000);
+    const timestamp = asNumber(row.timestamp ?? row.t);
 
     return {
       c: current,
@@ -180,7 +180,8 @@ class FmpClient {
       l: asNumber(row.dayLow ?? row.low ?? row.l),
       o: asNumber(row.open ?? row.o),
       pc: previousClose,
-      t: timestamp
+      t: timestamp || Math.floor(Date.now() / 1000),
+      timestampIsReceipt: !timestamp
     };
   }
 
