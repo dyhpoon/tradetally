@@ -11,7 +11,7 @@
  *
  * Symbols: the bare base asset ticker ("BTC", "ETH"), which is what the app's
  * crypto price/chart paths recognise (cryptoAssets.js, finnhubClient
- * isCryptoSymbol -> CoinGecko). Kraken's XBT/XDG are mapped to BTC/DOGE.
+ * isCryptoSymbol -> CoinGecko). Kraken's XBT/XDG/NANO are mapped to BTC/DOGE/XNO.
  * instrument_type is 'crypto'. Pairing is keyed on the exchange market, not
  * the display symbol, so BTC-USD, BTC-EUR, spot BTC and a BTC perpetual never
  * net against each other.
@@ -26,6 +26,7 @@
  * in `fees` (as the Delta crypto CSV parser does). Fees an exchange charges in
  * the base asset reduce the received quantity instead (see hyperliquidService).
  */
+const { addQuantity } = require('../../utils/tradeQuantity');
 const OAuthBrokerBase = require('./oauthBrokerBase');
 const BrokerConnection = require('../../models/BrokerConnection');
 const { dateInTimezone } = require('../pnlEngine');
@@ -43,7 +44,7 @@ const {
   toIso
 } = require('./positionCycles');
 
-const ASSET_ALIASES = Object.freeze({ XBT: 'BTC', XDG: 'DOGE' });
+const ASSET_ALIASES = Object.freeze({ XBT: 'BTC', XDG: 'DOGE', NANO: 'XNO' });
 
 // Quotes treated as US dollars. Stablecoins trade within a fraction of a
 // percent of USD; treating them as USD keeps P&L in a currency the app sums.
@@ -126,7 +127,7 @@ class CryptoExchangeBase extends OAuthBrokerBase {
     return {
       symbol: cycle.symbol,
       side: cycle.side,
-      quantity: sigfig(entries.reduce((sum, fill) => sum + fill.quantity, 0)),
+      quantity: entries.reduce((sum, fill) => addQuantity(sum, fill.quantity), 0),
       entryPrice: weightedAverage(entries),
       exitPrice: cycle.closedAt ? weightedAverage(exits) : null,
       entryTime,

@@ -93,8 +93,8 @@
               </div>
               <div>
                 <div class="text-label">Profit Factor</div>
-                <div class="mt-1 text-xl font-semibold text-gray-900 dark:text-white">
-                  {{ formatDecimal(week.profit_factor) }}
+                <div class="mt-1 text-xl font-semibold text-gray-900 dark:text-white" :title="profitFactorTitle(week.profit_factor)">
+                  {{ formatProfitFactor(week.profit_factor) }}
                 </div>
               </div>
             </div>
@@ -105,7 +105,7 @@
         <div class="grid gap-6 lg:grid-cols-2">
           <div class="card">
             <div class="card-body">
-              <h3 class="heading-sub uppercase tracking-wider text-success">Your edge</h3>
+              <h3 class="heading-sub uppercase tracking-wider text-success">Best this week</h3>
               <template v-if="report.edge">
                 <p class="mt-2 text-lg font-semibold text-gray-900 dark:text-white">
                   {{ edgeLabel(report.edge) }}
@@ -114,16 +114,19 @@
                   {{ report.edge.trades }} {{ report.edge.trades === 1 ? 'trade' : 'trades' }} · {{ formatPercent(report.edge.win_rate) }} win rate ·
                   <span :class="pnlClass(report.edge.total_pnl)">{{ formatSignedMoney(report.edge.total_pnl) }}</span>
                 </p>
+                <p v-if="report.edge.trades < 5" class="mt-1 text-sm text-gray-500 dark:text-gray-400" data-edge-small-sample>
+                  {{ report.edge.trades === 1 ? 'One trade is' : `${report.edge.trades} trades is` }} too few to call this an edge yet.
+                </p>
               </template>
               <p v-else class="mt-2 text-sm text-gray-500 dark:text-gray-400">
-                No repeatable edge stood out this week (needs at least 2 trades in a group).
+                Nothing with at least 2 trades finished ahead this week.
               </p>
             </div>
           </div>
 
           <div class="card">
             <div class="card-body">
-              <h3 class="heading-sub uppercase tracking-wider text-danger">Your leak</h3>
+              <h3 class="heading-sub uppercase tracking-wider text-danger">Biggest drag this week</h3>
               <template v-if="report.leak">
                 <p class="mt-2 text-lg font-semibold text-gray-900 dark:text-white">
                   {{ leakLabel(report.leak) }}
@@ -194,7 +197,7 @@ import { ref, computed, onMounted } from 'vue'
 import { DocumentChartBarIcon } from '@heroicons/vue/24/outline'
 import api from '@/services/api'
 import { formatTradeDate } from '@/utils/date'
-import { formatDecimal, formatPercent as formatPercentBase } from '@/utils/formatters'
+import { formatPercent as formatPercentBase, formatProfitFactor, profitFactorTitle } from '@/utils/formatters'
 import { useNotification } from '@/composables/useNotification'
 
 const { showError, showSuccess } = useNotification()

@@ -110,7 +110,7 @@
                   >Pro</router-link>
                 </label>
                 <p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
-                  Receive behavioral analytics alerts for patterns like revenge trading and overconfidence warnings
+                  Receive behavioral analytics alerts for patterns like revenge trading
                 </p>
               </div>
               <label
@@ -170,6 +170,21 @@
           </div>
         </section>
 
+        <section>
+          <h4 class="text-label bg-gray-100 dark:bg-gray-800/60 px-4 py-2.5 rounded-md">In-app notifications</h4>
+          <label v-for="item in inAppOptions" :key="item.key" class="flex items-center justify-between gap-4 px-4 py-3 cursor-pointer">
+            <span class="text-sm font-medium">{{ item.label }}
+              <span class="block mt-1 text-xs font-normal text-gray-500 dark:text-gray-400">{{ item.description }}</span>
+            </span>
+            <span class="relative inline-flex shrink-0">
+              <input type="checkbox" v-model="preferences[item.key]" :disabled="updating"
+                class="sr-only peer" @change="updatePreference(item.key)" />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+          <p class="px-4 text-xs text-gray-500 dark:text-gray-400">Import, sync and billing notices stay on.</p>
+        </section>
+
         <!-- Email Preferences -->
         <section>
           <div class="bg-gray-100 dark:bg-gray-800/60 px-4 py-2.5 rounded-md mb-2">
@@ -184,7 +199,7 @@
                   Marketing Emails
                 </label>
                 <p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
-                  Receive weekly trading summaries, product tips, trial reminders, review requests, and re-engagement emails
+                  Receive product updates, weekly trading summaries, tips, promotional offers, and re-engagement emails
                 </p>
               </div>
               <label class="relative inline-flex items-center cursor-pointer flex-shrink-0">
@@ -229,8 +244,8 @@
             <div class="text-sm text-primary-800 dark:text-primary-300">
               <p class="font-medium mb-1">About Notifications</p>
               <p class="text-xs">
-                Notification preferences control in-app and push notifications. Email preferences control marketing messages.
-                Critical security and account emails may still be sent regardless of these settings.
+                Notification preferences control in-app and push notifications. Email preferences control marketing and promotional emails.
+                Essential service and account notifications—such as security alerts and broker sync issues—will still be sent even if you opt out.
               </p>
             </div>
           </div>
@@ -269,7 +284,14 @@ const checkIcon = mdiCheck
 const infoIcon = mdiInformation
 
 // Data
+const inAppOptions = [
+  { key: 'notify_engagement', label: 'Journal and progress', description: 'Journal reminders, milestones, weekly reports and behavioral insights.' },
+  { key: 'notify_product_updates', label: 'Product updates', description: 'New features related to the tools you use. This doesn’t change your email preferences.' }
+]
+
 const preferences = ref({
+  notify_engagement: true,
+  notify_product_updates: false,
   notify_news_open_positions: true,
   notify_earnings_announcements: true,
   notify_price_alerts: true,

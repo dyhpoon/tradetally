@@ -70,6 +70,19 @@ describe('Trade Management dollar-risk defaults', () => {
     });
   });
 
+  test('saves fractional target sizes and includes the separate primary target in net R', async () => {
+    const { expected, ...trade } = calculationContracts.fractional_targets;
+    const req = { user: { id: 'user-1' }, params: { tradeId: 'abc' }, query: {},
+      body: { take_profit_targets: trade.take_profit_targets } };
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    db.query.mockResolvedValue({ rows: [trade] });
+    await controller.updateTradeLevels(req, res);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(JSON.parse(db.query.mock.calls[1][1][0])[0].shares).toBe(0.5);
+    await controller.getRMultipleAnalysis(req, res);
+    expect(res.json.mock.calls.at(-1)[0].analysis).toMatchObject(expected);
+  });
+
   test('valid stops take precedence while an invalid trailed stop uses the dollar fallback', async () => {
     const rows = [
       row(1, { stop_loss: 95, exit_price: 110, pnl: 1000 }),   // proper stop: +2R
@@ -94,6 +107,17 @@ describe('Trade Management dollar-risk defaults', () => {
     expect(chart_data[2].actual_r).toBeCloseTo(-40, 2);
 
     expect(summary.total_actual_r).toBeCloseTo(-35, 2);
+  });
+
+  test('expired worthless options retain actual and management R', async () => {
+    const expired = { ...row(1, { stop_loss: 1, exit_price: 0, pnl: -200 }),
+      entry_price: 2, quantity: 1, instrument_type: 'option', contract_size: 100,
+      manual_target_hit_first: 'stop_loss' };
+    db.query.mockResolvedValue({ rows: [expired] });
+    const res = { json: jest.fn() };
+    await controller.getRPerformance({ user: { id: 'user-1' }, query: {} }, res);
+    expect(res.json.mock.calls[0][0].chart_data[0].actual_r).toBeCloseTo(-2);
+    expect(TargetHitAnalysisService.calculateManagementR(expired)).toBeCloseTo(-1);
   });
 
   test('Management R uses a valid stored stop instead of the dollar default', async () => {

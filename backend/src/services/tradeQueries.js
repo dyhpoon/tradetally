@@ -1,3 +1,6 @@
+const { hasOwnQuoteSql } = require('../utils/ownQuote');
+const { riskAmountSql, positionRSql } = require('../utils/riskSql');
+const { realTradeSql } = require('../utils/sampleDataSql');
 // TradeQueries — single seam for filtering trade data.
 //
 // Owns the WHERE-clause + parameter construction for trade list and analytics
@@ -12,10 +15,17 @@
 const db = require('../config/database');
 const Trade = require('../models/Trade');
 const { getUserTimezone } = require('../utils/timezone');
+const { tradeDaySql, getReportTimezone } = require('../utils/tradeDay');
+const { reportingAccountSql } = require('../utils/reportingAccounts');
 const { buildTradeDateRangeClause } = require('../utils/tradeDateFilter');
 const { buildExecutionDailyPnlRows } = require('../utils/executionPnlByDate');
 const { fxUsd } = require('../utils/tradeFx');
 const { restrictFiltersToTier } = require('../utils/tradeFilters');
+const { computeStreaks, buildStreakRowsSql } = require('./winLossStreaks');
+
+// v2: adds `streaks` (canonical win/loss streaks).
+// v3: adds `expectancy` and `payoff_ratio`; position R is dollar-weighted.
+const ANALYTICS_PAYLOAD_VERSION = 'v3';
 
 async function timedDbQuery(label, query, values = []) {
   const startedAt = Date.now();
@@ -75,73 +85,6 @@ async function getTradeListSelectColumns() {
   return select;
 }
 
-function futuresRootSql(alias) {
-  return `COALESCE(
-    NULLIF(UPPER(${alias}.underlying_asset), ''),
-    SUBSTRING(UPPER(REGEXP_REPLACE(${alias}.symbol, '^/', '')) FROM '^([A-Z][A-Z0-9]{0,3})(?:[FGHJKMNQUVXZ]\\d{1,2})$')
-  )`;
-}
-
-function futuresPointValueSql(alias) {
-  const root = futuresRootSql(alias);
-  return `CASE ${root}
-    WHEN 'ES' THEN 50
-    WHEN 'NQ' THEN 20
-    WHEN 'YM' THEN 5
-    WHEN 'RTY' THEN 50
-    WHEN 'MES' THEN 5
-    WHEN 'MNQ' THEN 2
-    WHEN 'MYM' THEN 0.5
-    WHEN 'M2K' THEN 5
-    WHEN 'CL' THEN 1000
-    WHEN 'MCL' THEN 100
-    WHEN 'NG' THEN 10000
-    WHEN 'MNG' THEN 1000
-    WHEN 'QG' THEN 2500
-    WHEN 'GC' THEN 100
-    WHEN 'MGC' THEN 10
-    WHEN 'SI' THEN 5000
-    WHEN 'SIL' THEN 1000
-    WHEN 'HG' THEN 12500
-    WHEN 'ZB' THEN 1000
-    WHEN 'ZN' THEN 1000
-    WHEN 'ZF' THEN 1000
-    WHEN 'ZT' THEN 2000
-    ELSE 50
-  END`;
-}
-
-function tradeMultiplierSql(alias) {
-  const root = futuresRootSql(alias);
-  return `CASE
-    WHEN LOWER(COALESCE(${alias}.instrument_type, 'stock')) = 'option'
-      THEN COALESCE(NULLIF(${alias}.contract_size, 0), 100)
-    WHEN LOWER(COALESCE(${alias}.instrument_type, 'stock')) IN ('future', 'futures') OR ${root} IS NOT NULL
-      THEN COALESCE(NULLIF(${alias}.point_value, 0), ${futuresPointValueSql(alias)})
-    ELSE 1
-  END`;
-}
-
-function riskPerUnitSql(alias) {
-  return `CASE
-    WHEN LOWER(${alias}.side) IN ('long', 'buy')
-      AND ${alias}.entry_price IS NOT NULL
-      AND ${alias}.stop_loss IS NOT NULL
-      AND ${alias}.stop_loss < ${alias}.entry_price
-      THEN ${alias}.entry_price - ${alias}.stop_loss
-    WHEN LOWER(${alias}.side) IN ('short', 'sell')
-      AND ${alias}.entry_price IS NOT NULL
-      AND ${alias}.stop_loss IS NOT NULL
-      AND ${alias}.stop_loss > ${alias}.entry_price
-      THEN ${alias}.stop_loss - ${alias}.entry_price
-    ELSE NULL
-  END`;
-}
-
-function riskAmountSql(alias) {
-  return `((${riskPerUnitSql(alias)}) * ${alias}.quantity * (${tradeMultiplierSql(alias)}))`;
-}
-
 function derivedRValueSql(alias = 't') {
   const riskAmount = riskAmountSql(alias);
   return `CASE
@@ -182,7 +125,7 @@ class TradeQueries {
   // billing-enabled instances) are treated as normal trades by this builder.
   // Users remove them via the "Remove sample data" action or by deleting them
   // individually like any other trade.
-  static async _buildWhereClause(userId, filters = {}) {
+  static async _buildWhereClause(userId, filters = {}, report_timezone = null) {
     // Advanced filters (days of week, hold time, P&L/price ranges, quality,
     // news, sectors, ...) are Pro-only. Every request path - trade list,
     // counts, exports, analytics, Trade Management, v1 - builds its WHERE
@@ -199,15 +142,11 @@ class TradeQueries {
     // explicitly for history, but do not affect default lists, metrics, or
     // charts. Unmanaged/unsorted trades remain part of the default population.
     if (filters.includeArchived !== true) {
-      whereClause += ` AND NOT EXISTS (
-        SELECT 1
-        FROM user_accounts reporting_account
-        WHERE reporting_account.user_id = t.user_id
-          AND reporting_account.account_identifier IS NOT NULL
-          AND reporting_account.account_identifier != ''
-          AND reporting_account.account_identifier = t.account_identifier
-          AND reporting_account.include_in_reports = false
-      )`;
+      whereClause += ` AND ${reportingAccountSql('t')}`;
+    }
+
+    if (filters.excludeSample === true) {
+      whereClause += ` AND ${realTradeSql('t')}`;
     }
 
     if (filters.symbol) {
@@ -244,7 +183,20 @@ class TradeQueries {
     }
 
     const dateRange = buildTradeDateRangeClause(filters, paramCount);
-    if (dateRange.clause) {
+    if (report_timezone && dateRange.clause) {
+      // Trade search matches either endpoint. Completed-position statistics
+      // belong to the local final exit day, including overnight positions.
+      const day = tradeDaySql('t', `$${paramCount++}`);
+      values.push(report_timezone);
+      if (filters.startDate) {
+        whereClause += ` AND ${day} >= $${paramCount++}::date`;
+        values.push(filters.startDate);
+      }
+      if (filters.endDate) {
+        whereClause += ` AND ${day} <= $${paramCount++}::date`;
+        values.push(filters.endDate);
+      }
+    } else if (dateRange.clause) {
       whereClause += dateRange.clause;
       dateRange.params.forEach(v => values.push(v));
       paramCount += dateRange.params.length;
@@ -260,6 +212,10 @@ class TradeQueries {
       whereClause += ` AND t.exit_time::date <= $${paramCount}`;
       values.push(filters.exitEndDate);
       paramCount++;
+    }
+
+    if (filters.needs_review) {
+      whereClause += ' AND t.import_warnings IS NOT NULL';
     }
 
     if (filters.importId) {
@@ -288,17 +244,26 @@ class TradeQueries {
       paramCount += filters.setups.length;
     }
 
+    const sectorCondition = (names, operator) => {
+      const classified = `EXISTS (SELECT 1 FROM symbol_categories sc WHERE sc.symbol = t.symbol AND sc.finnhub_industry ${operator})`;
+      if (!names.includes('Index ETFs') && !names.includes('Unclassified')) return classified;
+      return `(${classified} OR (
+        NOT EXISTS (SELECT 1 FROM symbol_categories sc WHERE sc.symbol=t.symbol AND NULLIF(sc.finnhub_industry, '') IS NOT NULL)
+        AND (CASE WHEN UPPER(t.symbol) IN ('SPY','QQQ') THEN 'Index ETFs' ELSE 'Unclassified' END) ${operator}
+      ))`;
+    };
+
     if (filters.sectors && filters.sectors.length > 0) {
       needsSectorOuterJoin = true;
       const placeholders = filters.sectors.map((_, i) => `$${paramCount + i}`).join(',');
-      whereClause += ` AND EXISTS (SELECT 1 FROM symbol_categories sc WHERE sc.symbol = t.symbol AND sc.finnhub_industry IN (${placeholders}))`;
+      whereClause += ' AND ' + sectorCondition(filters.sectors, `IN (${placeholders})`);
       filters.sectors.forEach(s => values.push(s));
       paramCount += filters.sectors.length;
     }
 
     if (filters.sector) {
       needsSectorOuterJoin = true;
-      whereClause += ` AND EXISTS (SELECT 1 FROM symbol_categories sc WHERE sc.symbol = t.symbol AND sc.finnhub_industry = $${paramCount})`;
+      whereClause += ' AND ' + sectorCondition([filters.sector], `= $${paramCount}`);
       values.push(filters.sector);
       paramCount++;
     }
@@ -388,7 +353,7 @@ class TradeQueries {
     }
 
     if (filters.daysOfWeek && filters.daysOfWeek.length > 0) {
-      const userTimezone = await getUserTimezone(userId);
+      const userTimezone = (await getUserTimezone(userId)) || 'UTC';
       const placeholders = filters.daysOfWeek.map((_, i) => `$${paramCount + i}`).join(',');
       whereClause += ` AND extract(dow from (t.entry_time AT TIME ZONE $${paramCount + filters.daysOfWeek.length})) IN (${placeholders})`;
       filters.daysOfWeek.forEach(d => values.push(d));
@@ -459,6 +424,14 @@ class TradeQueries {
       paramCount += filters.qualityGrades.length;
     }
 
+    // Playbook review status. Same predicate as
+    // Playbook.getTradeReviewSummaries (the trade list's Playbook Review
+    // column), so the filter and the column always agree.
+    if (filters.playbook_review === 'reviewed' || filters.playbook_review === 'unreviewed') {
+      const existence = filters.playbook_review === 'reviewed' ? 'EXISTS' : 'NOT EXISTS';
+      whereClause += ` AND ${existence} (SELECT 1 FROM trade_playbook_reviews tpr WHERE tpr.trade_id = t.id AND tpr.user_id = t.user_id AND tpr.review_type = 'adherence')`;
+    }
+
     if (filters.holdTime) {
       whereClause += Trade.getHoldTimeFilter(filters.holdTime);
     }
@@ -517,13 +490,13 @@ class TradeQueries {
         array_agg(DISTINCT ta.file_url) FILTER (WHERE ta.id IS NOT NULL) as attachment_urls,
         (SELECT array_agg(tch.chart_url ORDER BY tch.uploaded_at ASC) FROM trade_charts tch WHERE tch.trade_id = t.id) as chart_urls,
         count(DISTINCT tc.id)::integer as comment_count,
-        sc.finnhub_industry as sector,
+        COALESCE(NULLIF(sc.finnhub_industry, ''), CASE WHEN UPPER(t.symbol) IN ('SPY','QQQ') THEN 'Index ETFs' ELSE 'Unclassified' END) as sector,
         sc.company_name as company_name,
         tpg.detected_strategy as group_detected_strategy,
         tpg.leg_count as group_leg_count
       FROM (${subquery}) AS trade_ids
       INNER JOIN trades t ON t.id = trade_ids.id
-      LEFT JOIN price_monitoring pm ON pm.symbol = t.symbol
+      LEFT JOIN price_monitoring pm ON pm.symbol = t.symbol AND ${hasOwnQuoteSql('t')}
       LEFT JOIN trade_attachments ta ON t.id = ta.trade_id
       LEFT JOIN trade_comments tc ON t.id = tc.trade_id
       LEFT JOIN symbol_categories sc ON t.symbol = sc.symbol
@@ -540,50 +513,254 @@ class TradeQueries {
     return result.rows;
   }
 
-  // Aggregate analytics for a user matching the given filters.
-  // Fans out to 7 parallel queries that all share the same WHERE clause.
-  static async getAnalytics(userId, filters = {}) {
-    const analyticsStartedAt = Date.now();
-    console.log('Getting analytics for user:', userId, 'with filters:', filters);
-
-    const User = require('../models/User');
-    const { configFromSettings, breakevenPredicate, groupedBreakevenPredicate } = require('../utils/breakeven');
+  // Prepare the row query separately so dashboard queries can run in parallel
+  // and the yearly report can reuse the exact same attribution and FX logic.
+  static async prepareDailyQuery(userId, filters, userTimezone, groupByPosition, dollarRisk, breakevenConfig, { bucket = null } = {}) {
     const { POSITION_GROUP_KEY } = require('../utils/positionGrouping');
-    let useMedian = false;
-    let breakevenConfig = { mode: 'ticks', default: 0, byUnderlying: {} };
-    let userTimezone = 'UTC';
-    // Whole-trade win rate (issue #339): when the profile setting is on, the
-    // completed_trades CTE collapses multi-leg positions opened together into a
-    // single trade so the headline win rate / counts / profit factor are
-    // measured per position. Total P&L is unchanged.
-    let groupByPosition = false;
-    // Dollar-based defaults are available as a fallback when a current stop
-    // cannot define positive risk. Valid stops remain trade-specific.
-    let dollarRisk = null;
+    const derivedRValue = dollarRisk
+      ? derivedRValueWithDollarFallbackSql('t', dollarRisk)
+      : derivedRValueSql('t');
+    // Daily P&L is attributed to actual exit executions, not the position's
+    // single stored trade_date. Remove only the top-level date range from this
+    // row fetch so a position opened before the selected window can still
+    // contribute a partial exit inside it; buildExecutionDailyPnlRows applies
+    // the requested range to each realized execution afterward.
+    const dailyFilters = {
+      ...filters,
+      startDate: undefined,
+      endDate: undefined,
+      breakevenToleranceConfig: breakevenConfig
+    };
+    const {
+      whereClause: dailyWhereClause,
+      values: dailyValues
+    } = await this._buildWhereClause(userId, dailyFilters);
+    const dailyQueryValues = [...dailyValues];
+    let dailyCandidateDateClause = '';
+
+    if (filters.startDate || filters.endDate) {
+      const startParam = filters.startDate ? dailyQueryValues.length + 1 : null;
+      if (filters.startDate) dailyQueryValues.push(filters.startDate);
+      const endParam = filters.endDate ? dailyQueryValues.length + 1 : null;
+      if (filters.endDate) dailyQueryValues.push(filters.endDate);
+      const timezoneParam = dailyQueryValues.length + 1;
+      dailyQueryValues.push(userTimezone);
+
+      const eventTimestamp = "COALESCE(exec->>'exitTime', exec->>'exit_time', exec->>'datetime')";
+      const eventDate = `CASE
+        WHEN COALESCE(exec->>'exit_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$'
+          THEN exec->>'exit_date'
+        WHEN COALESCE(${eventTimestamp}, '') ~ '^\\d{4}-\\d{2}-\\d{2}'
+          THEN SUBSTRING(${eventTimestamp} FROM 1 FOR 10)
+        ELSE NULL
+      END`;
+      const rangeConditions = [];
+      // Timestamp strings are screened by their ISO date prefix to avoid a bad
+      // legacy value failing the whole query. Include one adjacent day on each
+      // side so timezone conversion cannot exclude a valid boundary event; the
+      // JS aggregator applies the exact user-timezone range afterward.
+      if (startParam) rangeConditions.push(`event_date >= TO_CHAR($${startParam}::date - 1, 'YYYY-MM-DD')`);
+      if (endParam) rangeConditions.push(`event_date <= TO_CHAR($${endParam}::date + 1, 'YYYY-MM-DD')`);
+      const exitRangeConditions = [];
+      if (startParam) {
+        exitRangeConditions.push(`${tradeDaySql('t', `$${timezoneParam}`)} >= $${startParam}::date`);
+      }
+      if (endParam) {
+        exitRangeConditions.push(`${tradeDaySql('t', `$${timezoneParam}`)} <= $${endParam}::date`);
+      }
+
+      dailyCandidateDateClause = ` AND (
+        (${exitRangeConditions.join(' AND ')})
+        OR EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.executions) = 'array' THEN t.executions ELSE '[]'::jsonb END) AS arr(exec)
+          CROSS JOIN LATERAL (SELECT ${eventDate} AS event_date) realized
+          WHERE ${rangeConditions.join(' AND ')}
+        )
+      )`;
+    }
+
+    return async () => {
+      const dailyPnLResult = await timedDbQuery('analytics.dailyPnLQuery', `
+        SELECT
+          t.id AS trade_id,
+          t.symbol,
+          t.side,
+          t.pnl,
+          t.commission,
+          t.fees,
+          t.entry_price,
+          t.quantity,
+          t.instrument_type,
+          t.contract_size,
+          t.point_value,
+          t.underlying_asset,
+          t.exit_time,
+          t.exit_price,
+          t.trade_date,
+          t.executions,
+          ${dollarRisk ? `COALESCE(${riskAmountSql('t')}, ${dollarRisk})` : riskAmountSql('t')} AS risk_amount,
+          ${riskAmountSql('t')} AS stop_risk_amount,
+          t.stop_loss,
+          t.original_currency,
+          t.exchange_rate,
+          t.original_entry_price_currency,
+          ${derivedRValue} AS derived_r_value,
+          ${groupByPosition ? `(${POSITION_GROUP_KEY})` : 'NULL'} AS position_key
+        FROM trades t
+        ${dailyWhereClause}
+        ${dailyCandidateDateClause}
+        ORDER BY t.id
+      `, dailyQueryValues);
+      // Manual/API trades can store amounts in their original currency (import
+      // conversion is best-effort); buildExecutionDailyPnlRows also reads money
+      // out of the executions JSONB, so normalize those rows to USD in JS
+      // before attribution. SQL aggregates above normalize via trade_amount_usd.
+      const { getUsdRateMap, normalizeRowToUsd, tradeBaseCurrency } = require('../utils/tradeFx');
+      const usdRates = dailyPnLResult.rows.some(row => tradeBaseCurrency(row) !== 'USD')
+        ? await getUsdRateMap() : null;
+      if (usdRates) {
+        for (const row of dailyPnLResult.rows) normalizeRowToUsd(row, usdRates);
+      }
+      return buildExecutionDailyPnlRows(
+        dailyPnLResult.rows,
+        userTimezone,
+        {
+          startDate: filters.startDate,
+          endDate: filters.endDate,
+          groupByPosition,
+          bucket
+        }
+      );
+    };
+  }
+
+  // User settings that shape every analytics number. Shared by getAnalytics
+  // and getRealizedPnlSeries so the Dashboard and Reports > Performance can
+  // never resolve them differently.
+  static async _analyticsSettings(userId) {
+    const User = require('../models/User');
+    const { configFromSettings } = require('../utils/breakeven');
+    const settings = {
+      useMedian: false,
+      // Whole-trade win rate (issue #339): when the profile setting is on, the
+      // completed_trades CTE collapses multi-leg positions opened together into
+      // a single trade so the headline win rate / counts / profit factor are
+      // measured per position. Total P&L is unchanged.
+      groupByPosition: false,
+      breakevenConfig: { mode: 'ticks', default: 0, byUnderlying: {} },
+      // Dollar-based defaults are available as a fallback when a current stop
+      // cannot define positive risk. Valid stops remain trade-specific.
+      dollarRisk: null,
+      userTimezone: 'UTC'
+    };
     try {
       const userSettings = await User.getSettings(userId);
-      useMedian = userSettings?.statistics_calculation === 'median';
-      groupByPosition = userSettings?.analytics_position_grouping === true;
-      breakevenConfig = configFromSettings(userSettings);
+      settings.useMedian = userSettings?.statistics_calculation === 'median';
+      settings.groupByPosition = userSettings?.analytics_position_grouping === true;
+      settings.breakevenConfig = configFromSettings(userSettings);
       const stopLossDollars = parseFloat(userSettings?.default_stop_loss_dollars);
       if (userSettings?.default_stop_loss_type === 'dollar' && isFinite(stopLossDollars) && stopLossDollars > 0) {
-        dollarRisk = stopLossDollars;
+        settings.dollarRisk = stopLossDollars;
       }
     } catch (error) {
       console.warn('Could not fetch user settings for analytics, using default (average):', error.message);
     }
-    try {
-      userTimezone = await getUserTimezone(userId);
-    } catch (error) {
-      console.warn('Could not fetch user timezone for daily analytics, using UTC:', error.message);
+    settings.userTimezone = await getReportTimezone(userId);
+    return settings;
+  }
+
+  // The Dashboard's realized P&L series (partial exits included, each exit on
+  // its local day) rolled up by `bucket`. Reports > Performance charts read
+  // this so their totals and drawdown match the Dashboard tiles exactly.
+  static async getRealizedPnlSeries(userId, filters = {}, { bucket = null } = {}) {
+    const { groupByPosition, dollarRisk, breakevenConfig, userTimezone } = await this._analyticsSettings(userId);
+    const query = await this.prepareDailyQuery(
+      userId, filters, userTimezone, groupByPosition, dollarRisk, breakevenConfig, { bucket }
+    );
+    return query();
+  }
+
+  // Max drawdown over a realized series, peak starting at zero. Shared by the
+  // Dashboard tile and the Performance drawdown chart.
+  static drawdownSeries(rows) {
+    let peak = 0;
+    let peakR = 0;
+    let maxDrawdown = 0;
+    const series = rows.map((row) => {
+      peak = Math.max(peak, row.cumulative_pnl);
+      peakR = Math.max(peakR, row.cumulative_r_value);
+      const drawdown = row.cumulative_pnl - peak;
+      maxDrawdown = Math.min(maxDrawdown, drawdown);
+      return {
+        trade_date: row.trade_date,
+        daily_pnl: row.daily_pnl,
+        cumulative_pnl: row.cumulative_pnl,
+        running_max_pnl: peak,
+        drawdown,
+        r_trade_count: row.r_trade_count,
+        r_value_drawdown: row.cumulative_r_value - peakR
+      };
+    });
+    return { series, maxDrawdown };
+  }
+
+  // Win/loss streaks (current + longest, by trade and by day) for any caller
+  // outside getAnalytics: Risk Signals, Analytics overview, AI context, Year
+  // Wrapped. Same query, rules and settings as getAnalytics().streaks. Pass
+  // `settings` when the caller already loaded them to skip the lookups.
+  static async getStreaks(userId, filters = {}, settings = {}) {
+    const User = require('../models/User');
+    const { configFromSettings } = require('../utils/breakeven');
+    const { POSITION_GROUP_KEY } = require('../utils/positionGrouping');
+
+    let { breakevenConfig, groupByPosition, timezone } = settings;
+    if (breakevenConfig === undefined || groupByPosition === undefined) {
+      let userSettings = null;
+      try {
+        userSettings = await User.getSettings(userId);
+      } catch (error) {
+        console.warn('Could not fetch user settings for streaks, using defaults:', error.message);
+      }
+      if (breakevenConfig === undefined) breakevenConfig = configFromSettings(userSettings);
+      if (groupByPosition === undefined) groupByPosition = userSettings?.analytics_position_grouping === true;
     }
+    if (!timezone) timezone = await getReportTimezone(userId);
+
+    const { whereClause, values } = await this._buildWhereClause(userId, {
+      ...filters,
+      breakevenToleranceConfig: breakevenConfig
+    }, timezone);
+    const result = await timedDbQuery('streaks.streakRowsQuery', buildStreakRowsSql({
+      whereClause,
+      groupByPosition,
+      breakevenConfig,
+      positionGroupKey: POSITION_GROUP_KEY
+    }), values);
+    return computeStreaks(result.rows, { timezone, breakevenConfig });
+  }
+
+  static async getAnalytics(userId, filters = {}) {
+    const analyticsStartedAt = Date.now();
+    console.log('Getting analytics for user:', userId, 'with filters:', filters);
+
+    const { breakevenPredicate, groupedBreakevenPredicate } = require('../utils/breakeven');
+    const { POSITION_GROUP_KEY } = require('../utils/positionGrouping');
+    const {
+      useMedian,
+      groupByPosition,
+      breakevenConfig,
+      dollarRisk,
+      userTimezone
+    } = await this._analyticsSettings(userId);
 
     // Pass the config we just fetched into the WHERE builder so it doesn't
     // re-query user settings for the pnlType filter.
     const { whereClause, values } = await this._buildWhereClause(userId, {
       ...filters,
       breakevenToleranceConfig: breakevenConfig
-    });
+    }, userTimezone);
+    const close_day = tradeDaySql('t', `$${values.length + 1}`);
 
     // Breakeven predicates: one over the completed_trades CTE aliases
     // (trade_pnl / trade_costs), one over the raw columns used by the daily query.
@@ -623,65 +800,12 @@ class TradeQueries {
       ? derivedRValueWithDollarFallbackSql('t', dollarRisk)
       : derivedRValueSql('t');
 
-    // Daily P&L is attributed to actual exit executions, not the position's
-    // single stored trade_date. Remove only the top-level date range from this
-    // row fetch so a position opened before the selected window can still
-    // contribute a partial exit inside it; buildExecutionDailyPnlRows applies
-    // the requested range to each realized execution afterward.
-    const dailyFilters = {
-      ...filters,
-      startDate: undefined,
-      endDate: undefined,
-      breakevenToleranceConfig: breakevenConfig
-    };
-    const {
-      whereClause: dailyWhereClause,
-      values: dailyValues
-    } = await this._buildWhereClause(userId, dailyFilters);
-    const dailyQueryValues = [...dailyValues];
-    let dailyCandidateDateClause = '';
+    const daily_query = await this.prepareDailyQuery(userId, filters, userTimezone, groupByPosition, dollarRisk, breakevenConfig);
 
-    if (filters.startDate || filters.endDate) {
-      const startParam = filters.startDate ? dailyQueryValues.length + 1 : null;
-      if (filters.startDate) dailyQueryValues.push(filters.startDate);
-      const endParam = filters.endDate ? dailyQueryValues.length + 1 : null;
-      if (filters.endDate) dailyQueryValues.push(filters.endDate);
-      const timezoneParam = dailyQueryValues.length + 1;
-      dailyQueryValues.push(userTimezone);
-
-      const eventTimestamp = "COALESCE(exec->>'exitTime', exec->>'exit_time', exec->>'datetime')";
-      const eventDate = `CASE
-        WHEN COALESCE(exec->>'exit_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$'
-          THEN (exec->>'exit_date')::date
-        WHEN COALESCE(${eventTimestamp}, '') ~ '^\\d{4}-\\d{2}-\\d{2}'
-          THEN SUBSTRING(${eventTimestamp} FROM 1 FOR 10)::date
-        ELSE NULL
-      END`;
-      const rangeConditions = [];
-      // Timestamp strings are screened by their ISO date prefix to avoid a bad
-      // legacy value failing the whole query. Include one adjacent day on each
-      // side so timezone conversion cannot exclude a valid boundary event; the
-      // JS aggregator applies the exact user-timezone range afterward.
-      if (startParam) rangeConditions.push(`event_date >= ($${startParam}::date - 1)`);
-      if (endParam) rangeConditions.push(`event_date <= ($${endParam}::date + 1)`);
-      const exitRangeConditions = [];
-      if (startParam) {
-        exitRangeConditions.push(`(t.exit_time AT TIME ZONE $${timezoneParam})::date >= $${startParam}::date`);
-      }
-      if (endParam) {
-        exitRangeConditions.push(`(t.exit_time AT TIME ZONE $${timezoneParam})::date <= $${endParam}::date`);
-      }
-
-      dailyCandidateDateClause = ` AND (
-        (t.exit_time IS NOT NULL AND ${exitRangeConditions.join(' AND ')})
-        OR EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(COALESCE(t.executions, '[]'::jsonb)) AS arr(exec)
-          CROSS JOIN LATERAL (SELECT ${eventDate} AS event_date) realized
-          WHERE ${rangeConditions.join(' AND ')}
-        )
-      )`;
-    }
+    // The SQL conversion function looks up FX rates and cannot be inlined.
+    // Avoid three function calls per USD trade in the full-history summary.
+    const summaryAmount = column =>
+      `CASE WHEN t.original_currency = 'USD' THEN t.${column} ELSE ${fxUsd(column)} END`;
 
     // Per-leg vs per-position completed_trades. The grouped form sums legs that
     // share account + underlying/symbol + entry_time into one synthetic trade.
@@ -692,36 +816,30 @@ class TradeQueries {
       ? `completed_trades AS (
         SELECT
           MIN(symbol) as symbol,
-          MIN(id::text) as trade_group,
-          SUM(${fxUsd('pnl')}) as trade_pnl,
-          SUM(COALESCE(${fxUsd('commission')}, 0) + COALESCE(${fxUsd('fees')}, 0)) as trade_costs,
-          COUNT(*) as execution_count,
+          SUM(${summaryAmount('pnl')}) as trade_pnl,
+          SUM(COALESCE(${summaryAmount('commission')}, 0) + COALESCE(${summaryAmount('fees')}, 0)) as trade_costs,
           AVG(pnl_percent) as avg_return_pct,
           MIN(trade_date) as first_trade_date,
-          MIN(entry_time) as first_entry,
-          MAX(COALESCE(exit_time, entry_time)) as last_exit,
-          SUM(${derivedRValue}) as r_value
+          ${positionRSql('t', dollarRisk)} as r_value
         FROM trades t
         ${whereClause}
           AND exit_price IS NOT NULL
           AND pnl IS NOT NULL
         GROUP BY ${POSITION_GROUP_KEY}
       )`
-      : `completed_trades AS (
+      // Without MATERIALIZED, PostgreSQL inlines this CTE and repeats the
+      // currency conversions for each aggregate and breakeven predicate.
+      : `completed_trades AS MATERIALIZED (
         SELECT
           symbol,
-          id as trade_group,
-          ${fxUsd('pnl')} as trade_pnl,
-          (COALESCE(${fxUsd('commission')}, 0) + COALESCE(${fxUsd('fees')}, 0)) as trade_costs,
+          ${summaryAmount('pnl')} as trade_pnl,
+          (COALESCE(${summaryAmount('commission')}, 0) + COALESCE(${summaryAmount('fees')}, 0)) as trade_costs,
           tick_size,
           point_value,
           quantity,
           underlying_asset,
-          1 as execution_count,
           pnl_percent as avg_return_pct,
           trade_date as first_trade_date,
-          entry_time as first_entry,
-          COALESCE(exit_time, entry_time) as last_exit,
           ${derivedRValue} as r_value
         FROM trades t
         ${whereClause}
@@ -748,6 +866,11 @@ class TradeQueries {
             : `AVG(trade_pnl) as avg_pnl,
                AVG(CASE WHEN ${beCte.isNot} AND trade_pnl > 0 THEN trade_pnl END) as avg_win,
                AVG(CASE WHEN ${beCte.isNot} AND trade_pnl < 0 THEN trade_pnl END) as avg_loss,`}
+          -- Expectancy, payoff and Sharpe are defined on means, whichever
+          -- average the user chose to see.
+          AVG(trade_pnl) as expectancy,
+          AVG(trade_pnl) FILTER (WHERE ${beCte.isNot} AND trade_pnl > 0)
+            / ABS(AVG(trade_pnl) FILTER (WHERE ${beCte.isNot} AND trade_pnl < 0)) as payoff_ratio,
           MAX(trade_pnl) as best_trade,
           MIN(trade_pnl) as worst_trade,
           COUNT(DISTINCT symbol) as symbols_traded,
@@ -759,27 +882,6 @@ class TradeQueries {
           SUM(CASE WHEN trade_pnl > 0 THEN trade_pnl ELSE 0 END) as total_gross_wins,
           SUM(CASE WHEN trade_pnl < 0 THEN trade_pnl ELSE 0 END) as total_gross_losses
         FROM completed_trades
-      ),
-      daily_pnl AS (
-        SELECT first_trade_date as trade_date, SUM(trade_pnl) as daily_pnl
-        FROM completed_trades
-        GROUP BY first_trade_date
-      ),
-      cumulative_daily_pnl AS (
-        SELECT
-          trade_date,
-          daily_pnl,
-          SUM(daily_pnl) OVER (ORDER BY trade_date) as cumulative_pnl
-        FROM daily_pnl
-      ),
-      drawdown_calc AS (
-        SELECT
-          trade_date,
-          daily_pnl,
-          cumulative_pnl,
-          MAX(cumulative_pnl) OVER (ORDER BY trade_date) as running_max,
-          cumulative_pnl - MAX(cumulative_pnl) OVER (ORDER BY trade_date) as drawdown
-        FROM cumulative_daily_pnl
       )
       SELECT
         ts.total_trades,
@@ -799,9 +901,8 @@ class TradeQueries {
         ts.avg_r_value,
         ts.total_r_value,
         ts.pnl_stddev,
-        dp.max_daily_gain,
-        dp.max_daily_loss,
-        COALESCE(dd.max_drawdown, 0) as max_drawdown,
+        ts.expectancy,
+        ts.payoff_ratio,
         CASE
           WHEN ts.total_gross_losses = 0 THEN
             CASE WHEN ts.total_gross_wins > 0 THEN 999.99 ELSE 0 END
@@ -817,32 +918,20 @@ class TradeQueries {
         END as win_rate_excluding_breakeven,
         CASE
           WHEN ts.pnl_stddev = 0 OR ts.pnl_stddev IS NULL THEN 0
-          ELSE (ts.avg_pnl / ts.pnl_stddev)
+          ELSE (ts.expectancy / ts.pnl_stddev)
         END as sharpe_ratio
       FROM trade_stats ts
-      LEFT JOIN (
-        SELECT
-          MAX(daily_pnl) as max_daily_gain,
-          MIN(daily_pnl) as max_daily_loss
-        FROM daily_pnl
-      ) dp ON true
-      LEFT JOIN (
-        SELECT
-          MIN(drawdown) as max_drawdown,
-          COUNT(*) as dd_count
-        FROM drawdown_calc
-      ) dd ON true
     `;
 
     const [
       executionResult,
       analyticsResult,
       symbolResult,
-      dailyPnLResult,
+      dailyPnlRows,
       dailyWinRateResult,
       topTradesResult,
       bestWorstResult,
-      recentTradePnlsResult
+      streakRowsResult
     ] = await Promise.all([
       timedDbQuery('analytics.executionCountQuery', executionCountQuery, values),
       timedDbQuery('analytics.analyticsQuery', analyticsQuery, values),
@@ -894,32 +983,7 @@ class TradeQueries {
         ORDER BY total_pnl DESC
         LIMIT 10
       `, values),
-      timedDbQuery('analytics.dailyPnLQuery', `
-        SELECT
-          t.id AS trade_id,
-          t.symbol,
-          t.side,
-          t.pnl,
-          t.commission,
-          t.fees,
-          t.entry_price,
-          t.quantity,
-          t.instrument_type,
-          t.contract_size,
-          t.point_value,
-          t.underlying_asset,
-          t.exit_time,
-          t.executions,
-          t.original_currency,
-          t.exchange_rate,
-          t.original_entry_price_currency,
-          ${derivedRValue} AS derived_r_value,
-          (${POSITION_GROUP_KEY}) AS position_key
-        FROM trades t
-        ${dailyWhereClause}
-        ${dailyCandidateDateClause}
-        ORDER BY t.id
-      `, dailyQueryValues),
+      daily_query(),
       timedDbQuery('analytics.dailyWinRateQuery', groupByPosition ? `
         -- Whole-trade mode: wins/losses counted per position, not per leg, so
         -- the Daily Win Rate & P/R Ratio widget matches the headline win rate.
@@ -927,11 +991,11 @@ class TradeQueries {
         -- the configured range around combined gross P&L.
         WITH positions AS (
           SELECT
-            MIN(trade_date) as trade_date,
+            MAX(${close_day}) as trade_date,
             SUM(COALESCE(${fxUsd('pnl')}, 0)) as pnl,
             SUM(COALESCE(${fxUsd('pnl')}, 0) + COALESCE(${fxUsd('commission')}, 0) + COALESCE(${fxUsd('fees')}, 0)) as gross_pnl
           FROM trades t
-          ${whereClause}
+          ${whereClause} AND t.exit_price IS NOT NULL AND t.pnl IS NOT NULL
           GROUP BY ${POSITION_GROUP_KEY}
         )
         SELECT
@@ -950,12 +1014,12 @@ class TradeQueries {
             ELSE ROUND(ABS(AVG(pnl) FILTER (WHERE ${beGroupedDaily.isNot} AND pnl > 0) / AVG(pnl) FILTER (WHERE ${beGroupedDaily.isNot} AND pnl < 0))::numeric, 2)
           END as pl_ratio
         FROM positions
-        GROUP BY trade_date
+        GROUP BY 1
         HAVING COUNT(*) > 0
         ORDER BY trade_date
       ` : `
         SELECT
-          trade_date,
+          ${close_day} as trade_date,
           COUNT(*) FILTER (WHERE ${beDaily.isNot} AND COALESCE(pnl, 0) > 0) as wins,
           COUNT(*) FILTER (WHERE ${beDaily.isNot} AND COALESCE(pnl, 0) < 0) as losses,
           COUNT(*) FILTER (WHERE ${beDaily.is}) as breakeven,
@@ -970,11 +1034,11 @@ class TradeQueries {
             ELSE ROUND(ABS(AVG(${fxUsd('pnl')}) FILTER (WHERE ${beDaily.isNot} AND pnl > 0) / AVG(${fxUsd('pnl')}) FILTER (WHERE ${beDaily.isNot} AND pnl < 0))::numeric, 2)
           END as pl_ratio
         FROM trades t
-        ${whereClause}
-        GROUP BY trade_date
+        ${whereClause} AND t.exit_price IS NOT NULL AND t.pnl IS NOT NULL
+        GROUP BY 1
         HAVING COUNT(*) > 0
         ORDER BY trade_date
-      `, values),
+      `, [...values, userTimezone]),
       timedDbQuery('analytics.topTradesQuery', groupByPosition ? `
         -- Whole-trade mode (issue #339): rank combined positions, not legs, so a
         -- spread's hedge leg can't show up as a "worst trade" while its winning
@@ -1030,7 +1094,7 @@ class TradeQueries {
           SELECT 'best' as type, id, symbol, ${fxUsd('entry_price')} as entry_price, ${fxUsd('exit_price')} as exit_price,
                  quantity, ${fxUsd('pnl')} as pnl, trade_date
           FROM trades t
-          ${whereClause} AND pnl IS NOT NULL AND pnl > 0
+          ${whereClause} AND exit_price IS NOT NULL AND pnl IS NOT NULL AND pnl > 0
           ORDER BY ${fxUsd('pnl')} DESC
           LIMIT 5
         )
@@ -1039,7 +1103,7 @@ class TradeQueries {
           SELECT 'worst' as type, id, symbol, ${fxUsd('entry_price')} as entry_price, ${fxUsd('exit_price')} as exit_price,
                  quantity, ${fxUsd('pnl')} as pnl, trade_date
           FROM trades t
-          ${whereClause} AND pnl IS NOT NULL AND pnl < 0
+          ${whereClause} AND exit_price IS NOT NULL AND pnl IS NOT NULL AND pnl < 0
           ORDER BY ${fxUsd('pnl')} ASC
           LIMIT 5
         )
@@ -1077,7 +1141,7 @@ class TradeQueries {
         (
           SELECT 'best' as type, id, symbol, ${fxUsd('pnl')} as pnl, trade_date
           FROM trades t
-          ${whereClause} AND pnl IS NOT NULL AND pnl > 0
+          ${whereClause} AND exit_price IS NOT NULL AND pnl IS NOT NULL AND pnl > 0
           ORDER BY ${fxUsd('pnl')} DESC
           LIMIT 1
         )
@@ -1085,53 +1149,24 @@ class TradeQueries {
         (
           SELECT 'worst' as type, id, symbol, ${fxUsd('pnl')} as pnl, trade_date
           FROM trades t
-          ${whereClause} AND pnl IS NOT NULL AND pnl < 0
+          ${whereClause} AND exit_price IS NOT NULL AND pnl IS NOT NULL AND pnl < 0
           ORDER BY ${fxUsd('pnl')} ASC
           LIMIT 1
         )
       `, values),
-      // Recent closed-trade P&Ls (chronological) for per-trade streak detection
-      // on the dashboard StreakMomentumCard. Capped at 500 — far more than any
-      // realistic winning/losing run, but still a small payload (~5 KB).
-      timedDbQuery('analytics.recentTradePnlsQuery', `
-        SELECT pnl, trade_date, exit_time
-        FROM (
-          SELECT ${fxUsd('pnl')} as pnl, trade_date, entry_time, exit_time
-          FROM trades t
-          ${whereClause}
-            AND pnl IS NOT NULL
-            AND exit_price IS NOT NULL
-          ORDER BY exit_time DESC NULLS LAST,
-                   trade_date DESC,
-                   entry_time DESC NULLS LAST
-          LIMIT 500
-        ) recent
-        ORDER BY exit_time ASC NULLS LAST,
-                 trade_date ASC,
-                 entry_time ASC NULLS LAST
-      `, values)
+      // Classified closed trades in exit-time order: the single source for
+      // win/loss streaks (see services/winLossStreaks.js).
+      timedDbQuery('analytics.streakRowsQuery', buildStreakRowsSql({
+        whereClause,
+        groupByPosition,
+        breakevenConfig,
+        positionGroupKey: POSITION_GROUP_KEY
+      }), values)
     ]);
 
     const executionCount = parseInt(executionResult.rows[0].execution_count) || 0;
     const analytics = analyticsResult.rows[0];
-    // Manual/API trades can store amounts in their original currency (import
-    // conversion is best-effort); buildExecutionDailyPnlRows also reads money
-    // out of the executions JSONB, so normalize those rows to USD in JS
-    // before attribution. SQL aggregates above normalize via trade_amount_usd.
-    const { getUsdRateMap, normalizeRowToUsd } = require('../utils/tradeFx');
-    const usdRates = await getUsdRateMap();
-    if (usdRates) {
-      for (const row of dailyPnLResult.rows) normalizeRowToUsd(row, usdRates);
-    }
-    const dailyPnlRows = buildExecutionDailyPnlRows(
-      dailyPnLResult.rows,
-      userTimezone,
-      {
-        startDate: filters.startDate,
-        endDate: filters.endDate,
-        groupByPosition
-      }
-    );
+    const streaks = computeStreaks(streakRowsResult.rows, { timezone: userTimezone, breakevenConfig });
     const dailyPnlValues = dailyPnlRows.map((row) => Number(row.daily_pnl) || 0);
     const executionMaxDailyGain = dailyPnlValues.length > 0
       ? Math.max(...dailyPnlValues)
@@ -1144,11 +1179,23 @@ class TradeQueries {
     const bestTrade = bestWorstResult.rows.find(t => t.type === 'best') || null;
     const worstTrade = bestWorstResult.rows.find(t => t.type === 'worst') || null;
     const totalTrades = parseInt(analytics.total_trades) || 0;
-    const totalNetPnL = parseFloat(analytics.total_pnl) || 0;
-    const totalGrossPnL = (parseFloat(analytics.total_pnl) || 0) + (parseFloat(analytics.total_costs) || 0);
-    const totalCosts = parseFloat(analytics.total_costs) || 0;
-    const avgNetPnL = totalTrades > 0 ? totalNetPnL / totalTrades : 0;
-    const avgGrossPnL = totalTrades > 0 ? totalGrossPnL / totalTrades : 0;
+    // Period totals include partial exits. Per-trade averages and win/loss
+    // statistics describe only positions completed during the period.
+    const max_drawdown = this.drawdownSeries(dailyPnlRows).maxDrawdown;
+    let totalGrossPnL = 0;
+    for (const day of dailyPnlRows) {
+      totalGrossPnL += day.daily_gross_pnl;
+    }
+    const last_day = dailyPnlRows.at(-1);
+    const totalNetPnL = last_day?.cumulative_pnl ?? 0;
+    const totalCosts = totalGrossPnL - totalNetPnL;
+    const closed_net = Number(analytics.total_pnl) || 0;
+    // In median mode the Dashboard labels this "Median net avg", so it must be
+    // the median (the same avg_pnl Reports > Performance shows), not the mean.
+    const avgNetPnL = useMedian
+      ? (parseFloat(analytics.avg_pnl) || 0)
+      : (totalTrades > 0 ? closed_net / totalTrades : 0);
+    const avgGrossPnL = totalTrades > 0 ? (closed_net + (Number(analytics.total_costs) || 0)) / totalTrades : 0;
 
     return {
       summary: {
@@ -1165,6 +1212,8 @@ class TradeQueries {
         avgGrossPnL,
         avgWin: parseFloat(analytics.avg_win) || 0,
         avgLoss: parseFloat(analytics.avg_loss) || 0,
+        expectancy: parseFloat(analytics.expectancy) || 0,
+        payoff_ratio: analytics.payoff_ratio == null ? null : parseFloat(analytics.payoff_ratio),
         bestTrade: parseFloat(analytics.best_trade) || 0,
         worstTrade: parseFloat(analytics.worst_trade) || 0,
         totalCosts,
@@ -1172,19 +1221,27 @@ class TradeQueries {
         winRateExcludingBreakeven: parseFloat(analytics.win_rate_excluding_breakeven) || 0,
         profitFactor: parseFloat(analytics.profit_factor) || 0,
         sharpeRatio: parseFloat(analytics.sharpe_ratio) || 0,
-        maxDrawdown: parseFloat(analytics.max_drawdown) || 0,
+        maxDrawdown: max_drawdown,
         maxDailyGain: executionMaxDailyGain,
         maxDailyLoss: executionMaxDailyLoss,
         symbolsTraded: parseInt(analytics.symbols_traded) || 0,
         tradingDays: dailyPnlRows.length,
         avgReturnPercent: parseFloat(analytics.avg_return_pct) || 0,
         avgRValue: parseFloat(analytics.avg_r_value) || 0,
-        totalRValue: parseFloat(analytics.total_r_value) || 0
+        totalRValue: last_day?.cumulative_r_value ?? 0
       },
       performanceBySymbol: symbolResult.rows,
       dailyPnL: dailyPnlRows,
       dailyWinRate: dailyWinRateResult.rows,
-      recentTradePnls: recentTradePnlsResult.rows,
+      streaks,
+      // Kept for API clients; the dashboard reads `streaks`. Each row carries
+      // the canonical outcome so breakeven trades are never colored as W/L.
+      recentTradePnls: streakRowsResult.rows.slice(-500).map(row => ({
+        pnl: Number(row.pnl) || 0,
+        trade_date: row.trade_day,
+        exit_time: row.exit_time,
+        outcome: row.outcome
+      })),
       topTrades: {
         best: topTradesResult.rows.filter(t => t.type === 'best'),
         worst: topTradesResult.rows.filter(t => t.type === 'worst')
@@ -1210,7 +1267,9 @@ class TradeQueries {
         canonical[k] = v;
       }
     }
-    return `analytics:user_${userId}:execution-fx-v2:${JSON.stringify(canonical)}`;
+    // Bump ANALYTICS_PAYLOAD_VERSION when the payload shape changes so
+    // persisted (analytics_cache, 24h) entries from older code are not served.
+    return `analytics:user_${userId}:${ANALYTICS_PAYLOAD_VERSION}:${JSON.stringify(canonical)}`;
   }
 }
 

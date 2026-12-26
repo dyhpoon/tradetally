@@ -39,6 +39,7 @@ const AIChatContext = require('../../../src/services/aiChatContext');
 const AITraderContext = require('../../../src/services/aiTraderContext');
 const Diary = require('../../../src/models/Diary');
 const Account = require('../../../src/models/Account');
+const db = require('../../../src/config/database');
 const Playbook = require('../../../src/models/Playbook');
 const mcpTools = require('../../../src/services/mcp/mcpTools');
 
@@ -235,12 +236,18 @@ describe('get_behavioral_insights', () => {
     AITraderContext.loadBehavior.mockResolvedValue({
       patterns: [{ type: 'revenge_trading', occurrences: 3 }],
       revenge: { events: 3, avg_trigger_loss_usd: -200, total_additional_loss_usd: -600, avg_size_increase_pct: 50 },
-      overconfidence: null,
+      after_wins: {
+        window_days: 365, streak_length: 3, trade_count: 40, other_count: 200, size_ratio: 1.4, other_size_ratio: 1,
+        strength: 'weak', direction: 'higher', result: { strength: 'none', direction: 'same' }, net_pnl_usd: -500
+      },
       active_streak: { type: 'loss', length: 2, total_pnl_usd: -100 }
     });
     AITraderContext.loadObserved.mockRejectedValue(new Error('db down'));
-    const { structured } = await run('get_behavioral_insights', {});
+    const { structured, text } = await run('get_behavioral_insights', {});
     expect(structured.revenge_trading.total_additional_loss).toBe(-300);
+    // The total is withheld until the results differ by more than chance.
+    expect(structured.size_after_wins).toMatchObject({ trades: 40, size_vs_usual: 1.4, net_pnl: null });
+    expect(text).toContain('position size higher (tentative), average result no clear difference');
     expect(structured.active_streak.total_pnl).toBe(-50);
     expect(structured.habits).toBeNull();
   });
@@ -319,5 +326,22 @@ describe('get_trading_vocabulary', () => {
     const without = await run('get_trading_vocabulary', {}, ctx(['trades:read']));
     expect(without.structured.accounts).toBeNull();
     expect(Account.findByUser).toHaveBeenCalledTimes(1);
+  });
+
+  test('adds account identifiers that only exist on trades', async () => {
+    AIChatTradeQuery.getKnownTerms.mockResolvedValue({ symbols: new Set(), strategies: [], setups: [], tags: [] });
+    Account.findByUser.mockResolvedValue([{ account_name: 'Main', account_identifier: 'U123', broker: 'ibkr', trade_count: 4 }]);
+    db.query.mockResolvedValue({ rows: [
+      { account_identifier: 'U123', broker: 'ibkr', trade_count: '4' },
+      { account_identifier: '****2643', broker: 'schwab', trade_count: '12' }
+    ] });
+
+    const { structured, text } = await run('get_trading_vocabulary', {});
+    expect(structured.accounts).toEqual([
+      { name: 'Main', identifier: 'U123', broker: 'ibkr', trades: 4 },
+      { name: null, identifier: '****2643', broker: 'schwab', trades: 12 }
+    ]);
+    expect(db.query.mock.calls[0][1]).toEqual([ctx().userId]);
+    expect(text).toContain('****2643');
   });
 });

@@ -1,5 +1,8 @@
 const db = require('../config/database');
+const { canonicalEventSql, distinctRevengePnlSql } = require('./revengeRule');
+const { profitFactorText } = require('../utils/profitFactor');
 const { fxUsd } = require('../utils/tradeFx');
+const { RETIRED_PATTERN_TYPE } = require('../utils/retiredPatterns');
 const AICurrency = require('./aiCurrency');
 
 /**
@@ -7,7 +10,7 @@ const AICurrency = require('./aiCurrency');
  *
  * One place that assembles everything TradeTally knows about the trader that
  * is NOT raw activity: the declared profile, what their trades reveal, known
- * behavioral tendencies, personality drift, the latest Edge Report, playbook
+ * behavioral tendencies, the latest Edge Report, playbook
  * rules and adherence, risk limits, watchlists, and holdings. Every AI prompt
  * (chat, analysis sessions, recommendations, journal analysis, Edge Report
  * narrative, weekly recap, dashboard insights) renders the same dossier so
@@ -16,9 +19,14 @@ const AICurrency = require('./aiCurrency');
  * Sections are loaded independently and omitted when empty or failing, so a
  * fresh install with no behavioral data still gets a valid dossier.
  */
+// Fewer flagged episodes than this are reported as too few to call a habit.
+const FEW_EPISODES = 5;
+
 class AITraderContext {
   static CACHE_TTL_MS = 2 * 60 * 1000;
   static BEHAVIOR_WINDOW_DAYS = 90;
+  // Trades that follow a winning streak are uncommon, so 90 days rarely holds enough to judge.
+  static AFTER_WINS_WINDOW_DAYS = 365;
   static OBSERVED_WINDOW_DAYS = 180;
   static MAX_WATCHLIST_SYMBOLS = 40;
   static MAX_HOLDINGS = 15;
@@ -28,7 +36,7 @@ class AITraderContext {
   static MAX_ABOUT_CHARS = 2000;
 
   static ALL_SECTIONS = [
-    'profile', 'observed', 'behavior', 'personality', 'edge',
+    'profile', 'observed', 'behavior', 'edge',
     'playbooks', 'risk', 'watchlist', 'holdings'
   ];
 
@@ -206,53 +214,65 @@ class AITraderContext {
     };
   }
 
+  /**
+   * How the trader sizes and does right after a run of wins, or null when the
+   * difference is no larger than chance. Pro only, like the page that shows it.
+   */
+  static async loadAfterWins(userId) {
+    const TierService = require('./tierService');
+    if (!await TierService.hasFeatureAccess(userId, 'overconfidence_analytics')) return null;
+    const windowDays = this.AFTER_WINS_WINDOW_DAYS;
+    const startDate = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const { net_pnl, other_net_pnl, ...facts } = await require('./behaviorStoryService').getAfterWins(userId, { startDate });
+    if (facts.strength === 'none' && facts.result.strength === 'none') return null;
+    return { window_days: windowDays, ...facts, net_pnl_usd: net_pnl, other_net_pnl_usd: other_net_pnl };
+  }
+
   /** Behavioral tendencies detected in the last BEHAVIOR_WINDOW_DAYS. */
   static async loadBehavior(userId) {
     const windowDays = this.BEHAVIOR_WINDOW_DAYS;
-    const [patterns, revenge, overconfidence, streaks] = await Promise.all([
+    const [patterns, revenge, afterWins, streaks] = await Promise.all([
       db.query(
         `SELECT pattern_type, COUNT(*)::int AS occurrences,
                 COUNT(*) FILTER (WHERE severity = 'high')::int AS high_severity,
                 MAX(detected_at) AS last_detected
          FROM behavioral_patterns
          WHERE user_id = $1 AND detected_at >= NOW() - ($2 * INTERVAL '1 day')
+           AND pattern_type <> '${RETIRED_PATTERN_TYPE}'
          GROUP BY pattern_type ORDER BY occurrences DESC LIMIT 8`,
         [userId, windowDays]
       ),
       db.query(
         `SELECT COUNT(*)::int AS events,
+                (SELECT COUNT(DISTINCT revenge_trade_id)::int
+                   FROM revenge_trading_events e, unnest(e.revenge_trades) AS revenge_trade_id
+                  WHERE e.user_id = $1 AND e.trigger_timestamp >= NOW() - ($2 * INTERVAL '1 day')) AS revenge_trades,
                 AVG(trigger_loss_amount) AS avg_trigger_loss,
-                SUM(total_additional_loss) AS total_additional_loss,
+                ${distinctRevengePnlSql(`rte.user_id = $1 AND rte.trigger_timestamp >= NOW() - ($2 * INTERVAL '1 day') AND ${canonicalEventSql('rte')}`)} AS follow_up_pnl,
                 AVG(position_size_increase_percent) AS avg_size_increase_pct,
                 AVG(time_window_minutes) AS avg_window_minutes,
                 MAX(trigger_timestamp) AS last_event
-         FROM revenge_trading_events
-         WHERE user_id = $1 AND trigger_timestamp >= NOW() - ($2 * INTERVAL '1 day')`,
+         FROM revenge_trading_events rte
+         WHERE rte.user_id = $1 AND rte.trigger_timestamp >= NOW() - ($2 * INTERVAL '1 day')
+           AND ${canonicalEventSql('rte')}`,
         [userId, windowDays]
       ),
-      db.query(
-        `SELECT COUNT(*)::int AS events,
-                AVG(win_streak_length) AS avg_streak_length,
-                AVG(position_size_increase_percent) AS avg_size_increase_pct,
-                COUNT(*) FILTER (WHERE outcome_after_streak = 'loss')::int AS ended_in_loss,
-                MAX(win_streak_end_date) AS last_event
-         FROM overconfidence_events
-         WHERE user_id = $1 AND COALESCE(win_streak_end_date, created_at) >= NOW() - ($2 * INTERVAL '1 day')`,
-        [userId, windowDays]
-      ),
-      db.query(
-        `SELECT streak_type, current_length, total_pnl, last_trade_date
-         FROM win_loss_streaks
-         WHERE user_id = $1 AND is_active = true
-         ORDER BY updated_at DESC LIMIT 1`,
-        [userId]
-      )
+      this.loadAfterWins(userId).catch(error => {
+        console.warn('[AI-CONTEXT] Could not check trade size after wins:', error.message);
+        return null;
+      }),
+      // Current win/loss run from the canonical calculation, so "N losses in
+      // a row" matches the dashboard.
+      require('./tradeQueries').getStreaks(userId, {}).catch(error => {
+        console.warn('[AI-CONTEXT] Could not load streaks:', error.message);
+        return null;
+      })
     ]);
 
     const revengeRow = revenge.rows[0] || {};
-    const overRow = overconfidence.rows[0] || {};
-    const streak = streaks.rows[0] || null;
-    const hasData = patterns.rows.length > 0 || revengeRow.events > 0 || overRow.events > 0 || streak;
+    const run = streaks?.byTrade?.current;
+    const streak = run && run.type && run.length > 0 ? run : null;
+    const hasData = patterns.rows.length > 0 || revengeRow.events > 0 || afterWins || streak;
     if (!hasData) return null;
 
     return {
@@ -265,71 +285,20 @@ class AITraderContext {
       })),
       revenge: revengeRow.events > 0 ? {
         events: revengeRow.events,
+        trades: Number(revengeRow.revenge_trades) || revengeRow.events,
         avg_trigger_loss_usd: this.toNumber(revengeRow.avg_trigger_loss),
-        total_additional_loss_usd: this.toNumber(revengeRow.total_additional_loss),
+        // Net P&L of the follow-up trades: negative when they lost more money.
+        total_additional_loss_usd: this.toNumber(revengeRow.follow_up_pnl),
         avg_size_increase_pct: this.toNumber(revengeRow.avg_size_increase_pct),
         avg_window_minutes: this.toNumber(revengeRow.avg_window_minutes),
         last_event: this.isoDate(revengeRow.last_event)
       } : null,
-      overconfidence: overRow.events > 0 ? {
-        events: overRow.events,
-        avg_streak_length: this.toNumber(overRow.avg_streak_length),
-        avg_size_increase_pct: this.toNumber(overRow.avg_size_increase_pct),
-        ended_in_loss: overRow.ended_in_loss,
-        last_event: this.isoDate(overRow.last_event)
-      } : null,
+      after_wins: afterWins,
       active_streak: streak ? {
-        type: streak.streak_type,
-        length: streak.current_length,
-        total_pnl_usd: this.toNumber(streak.total_pnl),
-        last_trade_date: this.isoDate(streak.last_trade_date)
-      } : null
-    };
-  }
-
-  /** Latest computed personality profile and drift reading. */
-  static async loadPersonality(userId) {
-    const [profile, drift] = await Promise.all([
-      db.query(
-        `SELECT primary_personality, personality_confidence, avg_hold_time_minutes,
-                avg_trade_frequency_per_day, risk_tolerance, position_sizing_consistency,
-                stop_loss_discipline, optimal_strategy_adherence, total_trades_analyzed,
-                analysis_end_date
-         FROM trading_personality_profiles
-         WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
-        [userId]
-      ),
-      db.query(
-        `SELECT analysis_date, previous_primary_personality, current_primary_personality,
-                drift_severity, hold_time_drift_percent, frequency_drift_percent,
-                risk_tolerance_drift, drift_performance_impact
-         FROM personality_drift_tracking
-         WHERE user_id = $1 ORDER BY analysis_date DESC LIMIT 1`,
-        [userId]
-      )
-    ]);
-    const row = profile.rows[0];
-    const driftRow = drift.rows[0];
-    if (!row && !driftRow) return null;
-    return {
-      primary: row?.primary_personality || null,
-      confidence: this.toNumber(row?.personality_confidence),
-      avg_hold_minutes: this.toNumber(row?.avg_hold_time_minutes),
-      trades_per_day: this.toNumber(row?.avg_trade_frequency_per_day),
-      observed_risk_tolerance: row?.risk_tolerance || null,
-      sizing_consistency: this.toNumber(row?.position_sizing_consistency),
-      stop_discipline: this.toNumber(row?.stop_loss_discipline),
-      strategy_adherence: this.toNumber(row?.optimal_strategy_adherence),
-      trades_analyzed: row?.total_trades_analyzed || null,
-      as_of: this.isoDate(row?.analysis_end_date),
-      drift: driftRow ? {
-        date: this.isoDate(driftRow.analysis_date),
-        from: driftRow.previous_primary_personality,
-        to: driftRow.current_primary_personality,
-        severity: driftRow.drift_severity,
-        hold_time_pct: this.toNumber(driftRow.hold_time_drift_percent),
-        frequency_pct: this.toNumber(driftRow.frequency_drift_percent),
-        performance_impact: this.toNumber(driftRow.drift_performance_impact)
+        type: streak.type,
+        length: streak.length,
+        total_pnl_usd: this.toNumber(streak.pnl),
+        last_trade_date: streak.endDate || null
       } : null
     };
   }
@@ -499,7 +468,6 @@ class AITraderContext {
         profile: () => this.loadProfile(userId),
         observed: () => this.loadObserved(userId),
         behavior: () => this.loadBehavior(userId),
-        personality: () => this.loadPersonality(userId),
         edge: () => this.loadEdge(userId),
         playbooks: () => this.loadPlaybooks(userId),
         risk: () => this.loadRisk(userId),
@@ -602,30 +570,30 @@ class AITraderContext {
   static formatBehavior(behavior, lines, currency) {
     if (!behavior) return;
     const money = value => currency.format(currency.fromUsd(value));
-    lines.push(`KNOWN TENDENCIES (detected by TradeTally in the last ${behavior.window_days} days):`);
+    lines.push(`PATTERNS FLAGGED BY TRADETALLY (last ${behavior.window_days} days). Detectors flag trades by timing and position size; a flag does not show intent or emotion, and fewer than ${FEW_EPISODES} episodes is too few to call a habit:`);
     if (behavior.revenge) {
       const r = behavior.revenge;
       const parts = [
-        `${r.events} revenge-trading episode${r.events === 1 ? '' : 's'}`,
+        `${r.trades ?? r.events} revenge trade${(r.trades ?? r.events) === 1 ? '' : 's'} after ${r.events} loss${r.events === 1 ? '' : 'es'}${r.events < FEW_EPISODES ? ' (too few to call a habit)' : ''}`,
         r.avg_trigger_loss_usd !== null ? `typically after a loss around ${money(Math.abs(r.avg_trigger_loss_usd))}` : null,
         r.avg_size_increase_pct !== null ? `size up about ${Math.round(r.avg_size_increase_pct)}% on the re-entry` : null,
         r.total_additional_loss_usd !== null ? `net ${money(r.total_additional_loss_usd)} on the follow-up trades` : null,
         r.last_event ? `last on ${r.last_event}` : null
       ].filter(Boolean).join(', ');
-      lines.push(`- Revenge trading: ${parts}`);
+      lines.push(`- Revenge trading detector: ${parts}`);
     }
-    if (behavior.overconfidence) {
-      const o = behavior.overconfidence;
-      const parts = [
-        `${o.events} overconfidence episode${o.events === 1 ? '' : 's'}`,
-        o.avg_streak_length !== null ? `after win streaks of about ${Math.round(o.avg_streak_length)}` : null,
-        o.avg_size_increase_pct !== null ? `size up about ${Math.round(o.avg_size_increase_pct)}%` : null,
-        o.ended_in_loss ? `${o.ended_in_loss} ended in a loss` : null,
-        o.last_event ? `last on ${o.last_event}` : null
-      ].filter(Boolean).join(', ');
-      lines.push(`- Overconfidence after wins: ${parts}`);
+    if (behavior.after_wins) {
+      const a = behavior.after_wins;
+      const tentative = finding => (finding.strength === 'weak' ? ' (tentative)' : '');
+      const size = a.strength === 'none'
+        ? 'position size was not clearly different'
+        : `position size was ${a.direction === 'higher' ? 'larger' : 'smaller'}${tentative(a)}, median ${a.size_ratio.toFixed(2)}x their recent usual size against ${a.other_size_ratio.toFixed(2)}x on other trades`;
+      const result = a.result.strength === 'none'
+        ? 'results were not clearly different'
+        : `average result per trade was ${a.result.direction === 'higher' ? 'better' : 'worse'}${tentative(a.result)}, net ${money(a.net_pnl_usd)} in total`;
+      lines.push(`- Trades opened right after ${a.streak_length} or more wins in a row (last ${a.window_days} days, ${a.trade_count} trades compared with ${a.other_count} others): ${size}; ${result}`);
     }
-    const otherPatterns = behavior.patterns.filter(p => !/revenge|overconfiden/i.test(p.type));
+    const otherPatterns = behavior.patterns.filter(p => !/revenge/i.test(p.type));
     otherPatterns.forEach(p => {
       lines.push(`- ${p.type.replace(/_/g, ' ')}: ${p.occurrences} occurrence${p.occurrences === 1 ? '' : 's'}${p.high_severity ? ` (${p.high_severity} high severity)` : ''}${p.last_detected ? `, last ${p.last_detected}` : ''}`);
     });
@@ -636,44 +604,13 @@ class AITraderContext {
     lines.push('');
   }
 
-  static formatPersonality(personality, lines) {
-    if (!personality) return;
-    lines.push('TRADING PERSONALITY (computed from behavior):');
-    if (personality.primary) {
-      const parts = [
-        `${personality.primary}${personality.confidence !== null ? ` (${Math.round(personality.confidence)}% confidence)` : ''}`,
-        personality.avg_hold_minutes !== null ? `avg hold ${this.formatMinutes(personality.avg_hold_minutes)}` : null,
-        personality.trades_per_day !== null ? `${personality.trades_per_day.toFixed(1)} trades/day` : null,
-        personality.observed_risk_tolerance ? `observed risk tolerance ${personality.observed_risk_tolerance}` : null
-      ].filter(Boolean).join(', ');
-      lines.push(`- Primary: ${parts}`);
-      const scores = [
-        personality.stop_discipline !== null ? `stop-loss discipline ${Math.round(personality.stop_discipline)}/100` : null,
-        personality.sizing_consistency !== null ? `sizing consistency ${Math.round(personality.sizing_consistency)}/100` : null,
-        personality.strategy_adherence !== null ? `strategy adherence ${Math.round(personality.strategy_adherence)}/100` : null
-      ].filter(Boolean).join(', ');
-      if (scores) lines.push(`- Scores: ${scores}`);
-    }
-    if (personality.drift) {
-      const d = personality.drift;
-      const change = d.from && d.to && d.from !== d.to ? `shifted from ${d.from} to ${d.to}` : 'no personality change';
-      const details = [
-        d.hold_time_pct !== null ? `hold time ${d.hold_time_pct >= 0 ? '+' : ''}${Math.round(d.hold_time_pct)}%` : null,
-        d.frequency_pct !== null ? `frequency ${d.frequency_pct >= 0 ? '+' : ''}${Math.round(d.frequency_pct)}%` : null,
-        d.performance_impact !== null ? `performance impact ${d.performance_impact >= 0 ? '+' : ''}${d.performance_impact.toFixed(1)}` : null
-      ].filter(Boolean).join(', ');
-      lines.push(`- Drift (${d.date || 'latest'}): ${d.severity || 'unknown'} severity, ${change}${details ? `; ${details}` : ''}`);
-    }
-    lines.push('');
-  }
-
   static formatEdge(edge, lines, currency) {
     if (!edge) return;
     const money = value => currency.format(currency.fromUsd(value));
     lines.push(`LATEST EDGE REPORT (week ${edge.period_start} to ${edge.period_end}):`);
     if (edge.week) {
       const w = edge.week;
-      lines.push(`- Week: ${w.total_trades ?? 'N/A'} trades, P&L ${w.total_pnl !== undefined ? money(w.total_pnl) : 'N/A'}, win rate ${this.percent(w.win_rate, 1)}, profit factor ${this.toNumber(w.profit_factor)?.toFixed(2) ?? 'N/A'}`);
+      lines.push(`- Week: ${w.total_trades ?? 'N/A'} trades, P&L ${w.total_pnl !== undefined ? money(w.total_pnl) : 'N/A'}, win rate ${this.percent(w.win_rate, 1)}, profit factor ${profitFactorText(w.profit_factor)}`);
     }
     if (edge.edge) {
       lines.push(`- Edge: ${edge.edge.name}${edge.edge.type ? ` (${edge.edge.type})` : ''}: ${edge.edge.trades ?? '?'} trades, ${edge.edge.total_pnl !== undefined ? money(edge.edge.total_pnl) : 'N/A'}, win rate ${this.percent(edge.edge.win_rate, 1)}`);
@@ -769,7 +706,6 @@ class AITraderContext {
     if (wanted.has('profile')) this.formatProfile(dossier.profile, lines);
     if (wanted.has('observed')) this.formatObserved(dossier.observed, lines, cur);
     if (wanted.has('behavior')) this.formatBehavior(dossier.behavior, lines, cur);
-    if (wanted.has('personality')) this.formatPersonality(dossier.personality, lines);
     if (wanted.has('edge')) this.formatEdge(dossier.edge, lines, cur);
     if (wanted.has('playbooks')) this.formatPlaybooks(dossier.playbooks, lines);
     if (wanted.has('risk')) this.formatRisk(dossier.risk, lines, cur);
@@ -803,7 +739,7 @@ class AITraderContext {
       '- Anchor on their stated goals and anything they asked you to remember; relate advice back to those.',
       '- Risk before returns: compare position size and open risk against their own limits, default stop, and typical size before discussing upside.',
       '- Process over outcome: judge trades by plan adherence, setup grade, and R, not by whether they made money.',
-      '- When a known tendency (revenge trading, overconfidence, drift) is relevant to the question, name it with its numbers and give one concrete guardrail.',
+      `- When a flagged pattern (revenge trading, size after wins, drift) is relevant, cite its count and what was measured, and suggest one guardrail to test. Describe it as timing and sizing, not as a state of mind, and call fewer than ${FEW_EPISODES} episodes tentative.`,
       '- Where the declared profile and observed behavior disagree, point out the gap plainly.',
       '- Do not invent data that is not in the dossier or the sections below.'
     ].join('\n');

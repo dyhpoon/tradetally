@@ -98,6 +98,39 @@ describe('getBacktestSessionData validation', () => {
     expect(payload.session.timezone).toBe('America/New_York');
   });
 
+  it('attaches prior-session warmup bars without metering the user', async () => {
+    db.query.mockResolvedValue({ rows: [] });
+    const sessionStart = Date.UTC(2026, 5, 12, 8, 0) / 1000; // Fri 04:00 ET
+    const priorBar = Date.UTC(2026, 5, 11, 14, 0) / 1000; // Thu 10:00 ET
+    marketData.getStockCandles
+      .mockResolvedValueOnce([{ time: sessionStart + 60, open: 10, high: 11, low: 9, close: 10.5, volume: 100 }])
+      .mockResolvedValueOnce([{ time: priorBar, open: 9, high: 10, low: 8, close: 9.5, volume: 50 }]);
+
+    const payload = await getBacktestSessionData('AAPL', '2026-06-12', 'user-1');
+    expect(payload.candles).toHaveLength(1);
+    expect(payload.warmup_candles).toHaveLength(1);
+    expect(payload.warmup_candles[0].time).toBe(priorBar);
+    expect(payload.warmup_session_date).toBe('2026-06-11');
+    // Session fetch is metered against the user; warmup is not
+    expect(marketData.getStockCandles.mock.calls[0][4]).toBe('user-1');
+    expect(marketData.getStockCandles.mock.calls[1][4]).toBeNull();
+  });
+
+  it('serves the session even when warmup history fails', async () => {
+    db.query.mockResolvedValue({ rows: [] });
+    const sessionStart = Date.UTC(2026, 5, 15, 8, 0) / 1000;
+    marketData.getStockCandles
+      .mockResolvedValueOnce([{ time: sessionStart + 60, open: 10, high: 11, low: 9, close: 10.5, volume: 100 }])
+      .mockRejectedValueOnce(new Error('provider down'));
+
+    // 2026-06-15 is a Monday: warmup looks back to Friday 06-12
+    const payload = await getBacktestSessionData('AAPL', '2026-06-15', 'user-1');
+    expect(payload.candles).toHaveLength(1);
+    expect(payload.warmup_candles).toEqual([]);
+    expect(payload.warmup_session_date).toBeNull();
+    expect(marketData.getStockCandles).toHaveBeenCalledTimes(2);
+  });
+
   it('returns 404 when the provider has no intraday data', async () => {
     db.query.mockResolvedValue({ rows: [] });
     marketData.getStockCandles.mockRejectedValue(new Error('no data'));
@@ -332,5 +365,39 @@ describe('getFuturesTradeChartData', () => {
     expect(payload.type).toBe('daily');
     expect(payload.interval).toBe('daily');
     expect(payload.candles).toHaveLength(1);
+  });
+});
+
+describe('overlapping equity session loads', () => {
+  const load = (owner = 'owner', date = '2026-06-12') =>
+    getBacktestSessionData('AAPL', date, owner, { includeWarmup: false });
+  beforeEach(() => {
+    jest.clearAllMocks();
+    db.query.mockResolvedValue({ rows: [] });
+    marketData.getStockCandles.mockImplementation(async (symbol, interval, from) =>
+      [{ time: from + 60, open: 10, high: 12, low: 10, close: 11, volume: 100 }]);
+  });
+
+  it('fetches and stores once, then checks the cache again on a later request', async () => {
+    const [a, b] = await Promise.all([load(), load()]);
+    expect(a.candles).toEqual(b.candles);
+    expect(marketData.getStockCandles).toHaveBeenCalledTimes(1);
+    expect(db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO intraday_candles'))).toHaveLength(1);
+    await load();
+    expect(marketData.getStockCandles).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps dates and metered callers separate', async () => {
+    await Promise.all([load(), load('another'), load('owner', '2026-06-15')]);
+    expect(marketData.getStockCandles).toHaveBeenCalledTimes(3);
+  });
+
+  it('clears rejected loads so the same session can be retried', async () => {
+    db.query.mockRejectedValueOnce(new Error('Unavailable cache'));
+    const results = await Promise.allSettled([load(), load()]);
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    expect(marketData.getStockCandles).not.toHaveBeenCalled();
+    await expect(load()).resolves.toMatchObject({ symbol: 'AAPL' });
+    expect(marketData.getStockCandles).toHaveBeenCalledTimes(1);
   });
 });

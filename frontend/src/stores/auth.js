@@ -4,6 +4,8 @@ import api from '@/services/api'
 import { setLoggedOut, setSessionAuthToken } from '@/services/api'
 import router from '@/router'
 import { useUiPreferencesStore } from '@/stores/uiPreferences'
+import { registrationErrorMessage } from '@/utils/registrationError'
+import { getBrowserTimezone } from '@/utils/browserTimezone'
 
 function hasSessionCookie() {
   if (typeof document === 'undefined') return false
@@ -28,6 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
   const loading = ref(false)
   const error = ref(null)
   const registrationConfig = ref(null)
+  const signupSession = ref(false)
   const pendingOnboarding = ref(false)
   let registrationConfigPromise = null
 
@@ -56,6 +59,8 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function clearAuthState() {
+    signupSession.value = false
+    pendingOnboarding.value = false
     user.value = null
     token.value = null
     setSessionAuthToken(null)
@@ -97,6 +102,7 @@ export const useAuthStore = defineStore('auth', () => {
       markAuthenticated(response.data.token)
 
       if (response.data.is_first_login === true) {
+        signupSession.value = true
         pendingOnboarding.value = true
       }
 
@@ -135,13 +141,20 @@ export const useAuthStore = defineStore('auth', () => {
   async function register(userData) {
     loading.value = true
     error.value = null
+    let accountCreated = false
 
     try {
-      const response = await api.post('/auth/register', userData)
+      // New accounts start in the browser's timezone. The server validates
+      // it and falls back to UTC.
+      const timezone = userData?.timezone || getBrowserTimezone()
+      const payload = timezone ? { ...userData, timezone } : userData
+      const response = await api.post('/auth/register', payload)
+      accountCreated = true
 
       // Auto-login: if backend returned a token, sign in immediately
       const { token: authToken } = response.data
       if (authToken) {
+        signupSession.value = true
         markAuthenticated(authToken)
 
         if (response.data.is_first_login) {
@@ -156,7 +169,9 @@ export const useAuthStore = defineStore('auth', () => {
       // No token means approval-pending — return for the view to handle
       return response.data
     } catch (err) {
-      error.value = err.response?.data?.error || 'Registration failed'
+      error.value = accountCreated
+        ? 'Your account was created, but we couldn’t finish signing you in. Please go to sign in to continue.'
+        : registrationErrorMessage(err)
       throw err
     } finally {
       loading.value = false
@@ -196,6 +211,9 @@ export const useAuthStore = defineStore('auth', () => {
       // Merge settings into user object (convert snake_case to camelCase)
       const settings = response.data.settings || {}
       const u = response.data.user || {}
+      // A session may expire without logout. Claim storage before any
+      // component can read the previous account's synced keys.
+      if (u.id != null) useUiPreferencesStore().claimAccount(u.id)
       user.value = {
         ...u,
         onboarding_completed: u.onboarding_completed ?? false,
@@ -344,6 +362,7 @@ export const useAuthStore = defineStore('auth', () => {
       const { token: authToken } = response.data
 
       if (response.data.is_first_login === true) {
+        signupSession.value = true
         pendingOnboarding.value = true
       }
 
@@ -393,6 +412,7 @@ export const useAuthStore = defineStore('auth', () => {
       markAuthenticated(verifyRes.data.token)
 
       if (verifyRes.data.is_first_login === true) {
+        signupSession.value = true
         pendingOnboarding.value = true
       }
 
@@ -501,6 +521,7 @@ export const useAuthStore = defineStore('auth', () => {
     loading,
     error,
     registrationConfig,
+    signupSession,
     pendingOnboarding,
     showOnboardingModal,
     isAuthenticated,

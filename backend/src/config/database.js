@@ -23,12 +23,16 @@ const poolConfig = {
   statement_timeout: parseInt(process.env.DB_STATEMENT_TIMEOUT || '30000', 10),
 };
 
-if (process.env.DATABASE_URL) {
-  const databaseUrl = new URL(process.env.DATABASE_URL);
+function connectionString(url) {
+  const databaseUrl = new URL(url);
   if (databaseUrl.hostname.endsWith('.neon.tech')) {
     databaseUrl.searchParams.set('sslmode', 'verify-full');
   }
-  poolConfig.connectionString = databaseUrl.toString();
+  return databaseUrl.toString();
+}
+
+if (process.env.DATABASE_URL) {
+  poolConfig.connectionString = connectionString(process.env.DATABASE_URL);
 } else {
   Object.assign(poolConfig, {
     host: process.env.DB_HOST,
@@ -47,14 +51,27 @@ if (dbSchema) {
   poolConfig.options = `-c search_path="${dbSchema}",public`;
 }
 
-const pool = new Pool(poolConfig);
-if (isVercelRuntime()) {
-  require('@vercel/functions').attachDatabasePool(pool);
+function createPool(config) {
+  const pool = new Pool(config);
+  if (isVercelRuntime()) {
+    require('@vercel/functions').attachDatabasePool(pool);
+  }
+  pool.on('error', (err) => {
+    console.error('Database pool error:', err);
+  });
+  return pool;
 }
 
-pool.on('error', (err) => {
-  console.error('Database pool error:', err);
-});
+const pool = createPool(poolConfig);
+// Neon's transaction pooler cannot keep a session lock across queries.
+let sessionPool;
+function connectSession() {
+  if (!isVercelRuntime()) return pool.connect();
+  const directUrl = process.env.DATABASE_URL_UNPOOLED;
+  if (!directUrl) throw new Error('DATABASE_URL_UNPOOLED is required for import locks');
+  sessionPool ??= createPool({ ...poolConfig, connectionString: connectionString(directUrl) });
+  return sessionPool.connect();
+}
 
 let postExitSchemaRepairPromise = null;
 
@@ -144,6 +161,7 @@ async function withTransaction(fn) {
 module.exports = {
   query,
   connect: () => pool.connect(),
+  connectSession,
   withTransaction,
   pool
 };

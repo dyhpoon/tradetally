@@ -1,6 +1,8 @@
 /** Reconcile broker fills before the round-trip parser discards duplicates.
  * Parsing/preview remains read-only unless the caller explicitly supplies this hook.
  */
+const { rawFill } = require('../../utils/splitFills');
+const { normalizePositionQuantity, addQuantity } = require('../../utils/tradeQuantity');
 const db = require('../../config/database');
 const { computeTradePnl } = require('../pnlEngine');
 const { parseDateTime, parseDate, parseNumeric } = require('../../utils/csv/shared');
@@ -22,6 +24,7 @@ function reader(record) {
 }
 function fillFromRecord(record, context = {}) {
   const read = reader(record);
+  const raw_quantity = parseNumeric(read('Quantity'), NaN);
   const raw_commission = read('IBCommission', 'Commission', 'Comm/Fee');
   const datetime = parseDateTime(read('DateTime', 'Date/Time', 'TradeDate'));
   const timezone = context.sourceTimezone || context.userTimezone || 'UTC';
@@ -37,7 +40,7 @@ function fillFromRecord(record, context = {}) {
     strike_price: instrument.strikePrice,
     expiration_date: instrument.expirationDate,
     option_type: instrument.optionType,
-    quantity: Math.abs(parseNumeric(read('Quantity'), NaN)),
+    quantity: Number.isFinite(raw_quantity) ? Math.abs(normalizePositionQuantity(raw_quantity)) : NaN,
     price: parseNumeric(read('TradePrice', 'Price'), NaN),
     action: String(read('Buy/Sell', 'BuySell')).toLowerCase(),
     trade_date: parseDate(read('TradeDate', 'DateTime', 'Date/Time')),
@@ -62,7 +65,14 @@ function hasUnrepresentedClose(trade) {
   if (trade.exit_price == null && trade.exit_time == null) return false;
   const fills = executionsOf(trade.executions);
   if (!fills.length || fills.some(e => !e.action)) return false;
-  return Math.abs(fills.reduce((sum, e) => sum + (e.action === 'sell' ? -1 : 1) * Math.abs(Number(e.quantity) || 0), 0)) > 0.000001;
+  return signedQuantity(fills) !== 0;
+}
+
+function signedQuantity(fills) {
+  return fills.reduce((sum, fill) => {
+    const quantity = Math.abs(Number(fill.quantity));
+    return addQuantity(sum, fill.action === 'sell' ? -quantity : quantity);
+  }, 0);
 }
 function stableMatch(execution, fill) {
   const execution_id = execution.execution_id ?? execution.executionId ?? execution.ibExecID;
@@ -98,10 +108,12 @@ function reconcileRecords(records, trades, context = {}, exclusions = []) {
       && sameContract(trade, fill) && executionsOf(trade.executions).some(execution => stableMatch(execution, fill) || executionIdentityMatches(execution, fill)));
     if (excluded_fill) { excluded++; continue; }
     if (!matches.length && !fill.correction) { remaining.push({ ...record, ibkr_report_type: fill.ibkr_report_type }); continue; }
-    const total_quantity = matches.reduce((sum, match) => sum + Math.abs(Number(match.execution.quantity)), 0);
+    // The broker reports a pre-split fill in the units of the day.
+    const reported = execution => rawFill(execution);
+    const total_quantity = matches.reduce((sum, match) => addQuantity(sum, Math.abs(Number(reported(match.execution).quantity))), 0);
     const ambiguous = fill.correction || (legacy && matches.length !== 1) || matches.some(({ trade }) => hasUnrepresentedClose(trade))
       || !Number.isFinite(fill.price) || !Number.isFinite(fill.quantity) || !(fill.quantity > 0)
-      || Math.abs(total_quantity - fill.quantity) > 0.000001
+      || normalizePositionQuantity(total_quantity) !== normalizePositionQuantity(fill.quantity)
       || matches.some(({ execution }) => execution.action !== fill.action);
     if (ambiguous) {
       warnings.push(`IBKR fill ${fill.execution_id || fill.trade_id || fill.symbol} needs review: correction, changed quantity/side, an unrepresented manual close, or ambiguous legacy identity. No financial values were replaced.`);
@@ -112,15 +124,17 @@ function reconcileRecords(records, trades, context = {}, exclusions = []) {
     for (const { trade, execution } of matches) {
       if (execution.ibkr_report_type === 'activity' && fill.ibkr_report_type === 'trade_confirmation') continue;
       const before = JSON.stringify(execution);
-      const allocation = Math.abs(Number(execution.quantity)) / fill.quantity;
+      const allocation = Math.abs(Number(reported(execution).quantity)) / fill.quantity;
       const rate = Number(trade.exchange_rate) || 1;
       if (fill.ibkr_commission !== null && Number.isFinite(fill.ibkr_commission)) {
         execution.commission = fill.ibkr_commission * allocation * rate;
         execution.fees = 0;
         execution.ibkr_commission = fill.ibkr_commission * allocation;
       } else if (execution.ibkr_commission === undefined) execution.ibkr_commission = null;
-      if (Number(execution.price) !== fill.price * rate && fill.ibkr_report_type === 'activity') {
-        execution.price = fill.price * rate;
+      if (Number(reported(execution).price) !== fill.price * rate && fill.ibkr_report_type === 'activity') {
+        const { split } = execution;
+        execution.price = split ? split.events.reduce((price, event) => price / event.ratio, fill.price * rate) : fill.price * rate;
+        if (split) split.original.price = fill.price * rate;
         price_changed.add(trade);
       }
       if (!(fill.ibkr_report_type === 'activity' && fill.ibkr_commission === null && execution.ibkr_report_type === 'trade_confirmation')) {
@@ -146,9 +160,9 @@ function contextFromRows(rows) {
     const keys = row.conid ? [position_key, `conid_${row.conid}`] : [position_key];
     for (const name of keys) (existingExecutions[name] ||= []).push(...executions);
     if (row.exit_price != null || row.exit_time != null) continue;
-    const signed_quantity = executions.reduce((sum, execution) => sum + (execution.action === 'sell' ? -1 : 1) * Math.abs(Number(execution.quantity) || 0), 0);
+    const signed_quantity = signedQuantity(executions);
     const position = { ...row, entryPrice: Number(row.entry_price), entryTime: row.entry_time, tradeDate: row.trade_date,
-      commission: Number(row.commission), quantity: executions.length ? Math.abs(signed_quantity) : Number(row.quantity), instrumentType: row.instrument_type,
+      commission: Number(row.commission), quantity: executions.length ? Math.abs(signed_quantity) : normalizePositionQuantity(row.quantity), instrumentType: row.instrument_type,
       strikePrice: row.strike_price, expirationDate: expiry, optionType: row.option_type,
       accountIdentifier: row.account_identifier || null, executions };
     existingOpenPositions.push(position);

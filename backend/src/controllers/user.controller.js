@@ -1,3 +1,6 @@
+const pagination = require('../utils/pagination');
+const { realTradeSql } = require('../utils/sampleDataSql');
+const { normalizeTimezone } = require('../utils/timezone');
 const User = require('../models/User');
 const Trade = require('../models/Trade');
 const TierService = require('../services/tierService');
@@ -11,7 +14,11 @@ const imageProcessor = require('../utils/imageProcessor');
 const imageStorage = require('../utils/imageStorage');
 const refreshTokenService = require('../services/refreshToken.service');
 const BillingService = require('../services/billingService');
-const { clearAuthUserCache } = require('../middleware/auth');
+const { clearAuthUserCache, generateToken, TOKEN_PURPOSES } = require('../middleware/auth');
+const { generateCsrfToken } = require('../middleware/csrf');
+const { setAuthCookies } = require('../utils/authCookies');
+const { revokeAllUserCredentials } = require('../services/credentialRevocation.service');
+const bcrypt = require('bcryptjs');
 
 const PROTECTED_EMAIL = (process.env.DEMO_EMAIL || 'demo@example.com').toLowerCase();
 
@@ -58,6 +65,16 @@ function handleAccountDeletionError(error, res, next) {
 // Tour ids come from frontend/src/constants/featureTours.js.
 const FEATURE_TOUR_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const FEATURE_TOUR_STATUSES = new Set(['completed', 'dismissed']);
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Bind a reissued mobile refresh token to the caller's device only when the
+// X-Device-ID header names a device this user actually owns.
+async function resolveOwnedDeviceId(deviceId, userId) {
+  if (!deviceId || !UUID_PATTERN.test(deviceId)) return null;
+  const result = await db.query('SELECT id FROM devices WHERE id = $1 AND user_id = $2', [deviceId, userId]);
+  return result.rows[0]?.id || null;
+}
 
 const userController = {
   /**
@@ -129,6 +146,45 @@ const userController = {
     }
   },
 
+  async sendDesktopLink(req, res, next) {
+    try {
+      const user = await User.findById(req.user.id);
+      if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      if (String(user.email || '').toLowerCase() === PROTECTED_EMAIL) {
+        return res.status(403).json({ error: 'Not available on the demo account' });
+      }
+      if (!EmailService.isConfigured() || !process.env.FRONTEND_URL) {
+        return res.status(503).json({ error: 'Email is not available on this server' });
+      }
+
+      const recent = await db.query(
+        `SELECT 1 FROM email_log
+          WHERE user_id = $1
+            AND email_type = 'desktop_link'
+            AND status = 'sent'
+            AND created_at > NOW() - INTERVAL '1 day'
+          LIMIT 1`,
+        [req.user.id]
+      );
+      if (recent.rows.length > 0) {
+        return res.json({ success: true, already_sent: true });
+      }
+
+      const sent = await EmailService.sendDesktopLinkEmail(
+        user.email,
+        user.id
+      );
+      if (!sent) {
+        return res.status(502).json({ error: 'We could not send the email. Please try again later.' });
+      }
+      res.json({ success: true, already_sent: false });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   /**
    * Get onboarding status for first-value banner (is user new and not yet activated?)
    * GET /api/users/onboarding-status
@@ -149,14 +205,18 @@ const userController = {
       const query = `
         SELECT
           (EXISTS(SELECT 1 FROM trades WHERE user_id = $1)
-           OR EXISTS(SELECT 1 FROM import_logs WHERE user_id = $1 AND status = 'completed')) as has_activated
+           OR EXISTS(SELECT 1 FROM import_logs WHERE user_id = $1 AND status = 'completed')) as has_activated,
+          EXISTS(SELECT 1 FROM trades WHERE user_id = $1
+            AND ${realTradeSql()}) AS has_imported
       `;
       const result = await db.query(query, [req.user.id]);
       const hasActivated = Boolean(result.rows[0]?.has_activated);
 
       res.json({
         is_new: isNew,
+        desktop_link_available: Boolean(process.env.FRONTEND_URL && EmailService.isConfigured()),
         has_activated: hasActivated,
+        has_imported: Boolean(result.rows[0]?.has_imported),
         created_at: user.created_at
       });
     } catch (error) {
@@ -214,7 +274,13 @@ const userController = {
       
       const updates = {};
       if (fullName !== undefined) updates.full_name = fullName;
-      if (timezone !== undefined) updates.timezone = timezone;
+      if (timezone !== undefined) {
+        const normalizedTimezone = normalizeTimezone(timezone);
+        if (!normalizedTimezone) {
+          return res.status(400).json({ error: 'Unknown timezone' });
+        }
+        updates.timezone = normalizedTimezone;
+      }
 
       // Check if email change is requested
       if (email !== undefined && email !== req.user.email) {
@@ -228,6 +294,9 @@ const userController = {
       }
 
       const user = await User.update(req.user.id, updates);
+      // Drop the cached auth user (in every process) so later requests see the
+      // new email/name instead of the cached row.
+      clearAuthUserCache(req.user.id);
 
       const response = { user };
       if (email !== undefined && email !== req.user.email) {
@@ -331,19 +400,59 @@ const userController = {
         return res.status(403).json({ error: 'This account is protected. Contact an administrator to change the password.' });
       }
 
-      const user = await User.findByEmail(req.user.email);
-      const isValid = await User.verifyPassword(user, currentPassword);
+      // Look up by id, not by req.user.email: req.user can come from the
+      // short-lived auth cache and carry a just-changed email address.
+      const user = await User.findByIdWithPasswordHash(req.user.id);
+      const isValid = user ? await User.verifyPassword(user, currentPassword) : false;
       
       if (!isValid) {
         return res.status(401).json({ error: 'Current password is incorrect' });
       }
 
-      await User.update(req.user.id, { password: newPassword });
-      await User.revokeSessions(req.user.id);
-      await refreshTokenService.revokeUserTokens(req.user.id, 'password_change');
+      // Change the password and revoke everything that could act as the user
+      // in one transaction: other sessions (session_version bump), refresh
+      // tokens, connected-app OAuth grants and API keys. If any step fails,
+      // the old password and credentials stay as they were.
+      const hashedPassword = await bcrypt.hash(newPassword, 10);
+      const revoked = await db.withTransaction(async (client) => {
+        await User.updatePassword(req.user.id, hashedPassword, client);
+        return revokeAllUserCredentials(req.user.id, 'password_change', client);
+      });
       clearAuthUserCache(req.user.id);
-      
-      res.json({ message: 'Password changed successfully' });
+
+      const response = {
+        message: 'Password changed successfully. All other sessions, connected apps and API keys have been signed out.',
+        revoked: {
+          connected_app_tokens: revoked.oauth_access_tokens + revoked.oauth_refresh_tokens,
+          api_keys: revoked.api_keys
+        }
+      };
+
+      // Keep the session that made the change signed in by issuing it fresh
+      // credentials at the new session_version. Every other session is out.
+      // The password has already changed, so a failure here must not turn
+      // into an error response: the caller just signs in again.
+      try {
+        const freshUser = await User.findById(req.user.id);
+        if (req.authSource === 'cookie') {
+          setAuthCookies(req, res, generateToken(freshUser, { purpose: TOKEN_PURPOSES.ACCESS }), generateCsrfToken());
+        } else {
+          const deviceId = await resolveOwnedDeviceId(req.deviceId, req.user.id);
+          const refreshTokenData = await refreshTokenService.generateRefreshToken(req.user.id, deviceId);
+          response.tokens = {
+            accessToken: refreshTokenService.generateAccessToken(freshUser),
+            refreshToken: refreshTokenData.token,
+            expiresIn: refreshTokenService.getAccessTokenSeconds(),
+            tokenType: 'Bearer'
+          };
+        }
+      } catch (reissueError) {
+        console.error('[AUTH] Password changed but session reissue failed:', reissueError.message);
+        response.requires_login = true;
+        response.message = 'Password changed successfully. Please sign in again with your new password.';
+      }
+
+      res.json(response);
     } catch (error) {
       next(error);
     }
@@ -401,9 +510,7 @@ const userController = {
   // Admin-only user management endpoints
   async getAllUsers(req, res, next) {
     try {
-      const page = parseInt(req.query.page) || 1;
-      const limit = parseInt(req.query.limit) || 25;
-      const offset = (page - 1) * limit;
+      const { page, limit, offset } = pagination(req.query, 25);
       const filters = {
         search: req.query.search || '',
         role: req.query.role || 'all',
@@ -701,31 +808,21 @@ const userController = {
       const jobQueue = require('../utils/jobQueue');
       const staleQualityCondition = tradeQualityService.getStaleQualityCondition();
 
-      // Count trades that need news enrichment
-      const newsCountQuery = `
-        SELECT COUNT(*) as count
-        FROM trades
-        WHERE user_id = $1
-          AND (has_news = FALSE OR has_news IS NULL OR news_checked_at IS NULL)
-      `;
-
-      // Count trades that need quality grading
-      const qualityCountQuery = `
-        SELECT COUNT(*) as count
-        FROM trades
-        WHERE user_id = $1
-          AND ${staleQualityCondition}
-          AND (instrument_type IS NULL OR instrument_type != 'future')
-      `;
-
-      const [newsCountResult, qualityCountResult] = await Promise.all([
-        db.query(newsCountQuery, [userId]),
-        db.query(qualityCountQuery, [userId])
-      ]);
-
-      const newsTradesCount = parseInt(newsCountResult.rows[0].count);
-      const qualityTradesCount = parseInt(qualityCountResult.rows[0].count);
-      const totalTradesCount = Math.max(newsTradesCount, qualityTradesCount);
+      // Count the union once, even when news and quality have only partial overlap.
+      const { rows: [counts] } = await db.query(`
+        SELECT COUNT(*) FILTER (WHERE needs_news) AS news_count,
+               COUNT(*) FILTER (WHERE needs_quality) AS quality_count,
+               COUNT(*) FILTER (WHERE needs_news OR needs_quality) AS total_count
+        FROM (
+          SELECT (has_news IS NOT TRUE OR news_checked_at IS NULL) AS needs_news,
+                 (${staleQualityCondition} AND instrument_type IS DISTINCT FROM 'future') AS needs_quality
+          FROM trades
+          WHERE user_id = $1
+        ) AS eligibility
+      `, [userId]);
+      const newsTradesCount = Number(counts.news_count);
+      const qualityTradesCount = Number(counts.quality_count);
+      const totalTradesCount = Number(counts.total_count);
 
       if (totalTradesCount === 0) {
         return res.json({

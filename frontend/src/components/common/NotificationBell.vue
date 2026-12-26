@@ -176,6 +176,7 @@
 </template>
 
 <script setup>
+import { notificationDestination } from '@/utils/notificationDestination'
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -212,11 +213,8 @@ import { useProAccess } from '@/composables/useProAccess'
 // The full notifications page is Pro-only; send free users to the upgrade
 // page (returning to /notifications after upgrading) instead of a silent bounce.
 const { showProLock } = useProAccess()
-const allNotificationsLink = computed(() =>
-  showProLock.value
-    ? { path: '/pricing', query: { redirect: '/notifications' } }
-    : '/notifications'
-)
+// The notifications page shows its own Pro lock, so free users land there too.
+const allNotificationsLink = '/notifications'
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -421,7 +419,10 @@ const handleNotificationClick = (notification) => {
   }
   
   // Navigate immediately based on notification type
-  if (notification.type === 'trade_comment' && notification.trade_id) {
+  const destination = notificationDestination(notification)
+  if (destination) {
+    router.push(destination)
+  } else if (notification.type === 'trade_comment' && notification.trade_id) {
     router.push(`/trades/${notification.trade_id}`)
   } else if (notification.type === 'price_alert') {
     router.push('/price-alerts')
@@ -437,6 +438,8 @@ const handleNotificationClick = (notification) => {
     router.push('/metrics/behavioral')
   } else if (notification.type === 'portfolio_alert') {
     router.push({ path: '/analysis', query: { tab: 'holdings' } })
+  } else if (notification.type === 'import_failed') {
+    router.push('/import')
   } else if (notification.type === 'web_mention_alert') {
     router.push('/web-mentions')
   } else if (['broker_reauth_expiring', 'broker_reauth_required'].includes(notification.type)) {

@@ -450,8 +450,11 @@
                                 <div class="spinner h-3.5 w-3.5"></div>
                                 <span>Updating prices ({{ pendingPriceCount }} remaining)…</span>
                             </div>
+                            <span v-else-if="pendingPriceCount > 0" class="text-xs text-yellow-700 dark:text-yellow-400">
+                                {{ pendingPriceCount }} prices may be out of date
+                            </span>
                             <button
-                                v-if="dirtyTargetSymbols.length > 0"
+                                v-if="dirtyTargetSymbols.length > 0 && !investmentsStore.portfolioRebalance?.account_weighted_targets"
                                 @click="saveAllTargetAllocations"
                                 :disabled="targetSaving"
                                 class="btn-primary btn-sm"
@@ -575,7 +578,7 @@
                             <tbody class="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
                                 <tr
                                     v-for="position in rebalanceRows"
-                                    :key="position.symbol"
+                                    :key="`${position.symbol}-${position.hasOwnQuote === false}`"
                                 >
                                     <td class="align-top px-4 py-3">
                                         <div class="flex items-center gap-3">
@@ -595,7 +598,7 @@
                                                     </span>
                                                 </div>
                                                 <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                                                    {{ formatNumber(position.totalShares) }} shares
+                                                    {{ formatNumber(position.totalShares) }} {{ position.hasOwnQuote === false ? 'contracts' : 'shares' }}
                                                     <span v-if="position.brokers"> • {{ position.brokers }}</span>
                                                 </p>
                                             </div>
@@ -608,6 +611,7 @@
                                                 class="spinner spinner-xs"
                                                 title="Fetching the latest price…"
                                             ></div>
+                                            <span v-else-if="position.priceStale" class="text-xs text-yellow-700 dark:text-yellow-400">Stale</span>
                                             <span>{{ position.currentValue === null ? "—" : formatCurrency(position.currentValue) }}</span>
                                         </div>
                                         <div class="text-xs text-gray-500 dark:text-gray-400">
@@ -618,7 +622,12 @@
                                         {{ formatPercent(position.actualAllocationPercent, false) }}
                                     </td>
                                     <td class="text-right text-sm px-4 py-3">
-                                        <div class="flex flex-col items-end gap-1">
+                                        <span v-if="investmentsStore.portfolioRebalance?.account_weighted_targets"
+                                              title="Weighted by account value. Select an account to edit its targets.">
+                                            {{ position.normalizedTargetPercent == null ? '—' : formatPercent(position.normalizedTargetPercent, false) }}
+                                        </span>
+                                        <span v-else-if="position.hasOwnQuote === false" title="Contracts have no live price here, so they cannot be given a target.">—</span>
+                                        <div v-else class="flex flex-col items-end gap-1">
                                             <input
                                                 v-model="targetAllocationDrafts[position.symbol]"
                                                 type="number"
@@ -1026,6 +1035,11 @@
                                 </p>
                             </div>
                         </section>
+
+                        <DcaReminderCard
+                            @add-position="showAddHoldingModal = true"
+                            @updated="refreshPortfolioAlertsAfterDcaUpdate"
+                        />
 
                         <section class="card overflow-hidden">
                             <div class="px-4 py-3 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
@@ -1518,6 +1532,7 @@ import StockLogo from "@/components/common/StockLogo.vue";
 import SymbolAutocomplete from "@/components/common/SymbolAutocomplete.vue";
 import IncomeAnalytics from "@/components/investments/IncomeAnalytics.vue";
 import ScreenerStartPanel from "@/components/investments/ScreenerStartPanel.vue";
+import DcaReminderCard from "@/components/investments/DcaReminderCard.vue";
 
 const router = useRouter();
 const route = useRoute();
@@ -1898,6 +1913,7 @@ async function loadPortfolioData({ force = false, periodOnly = false, preserveTa
             investmentsStore.fetchPortfolioPerformance(params),
             investmentsStore.fetchPortfolioRebalance(params),
             investmentsStore.fetchPortfolioAlerts(params),
+            investmentsStore.fetchDcaReminder(),
         ]);
         const positions = results[1].status === "fulfilled" ? results[1].value : [];
         syncTargetAllocationDrafts(positions, { preserveEdits: preserveTargetEdits });
@@ -2070,12 +2086,12 @@ function pruneComparisonSelection() {
 }
 
 onMounted(async () => {
+    // Non-blocking fetches that don't gate initial Holdings paint.
+    investmentsStore.fetchSearchHistory().catch(() => {});
+    const accountsPromise = fetchAccounts();
+
     try {
-        const [preferences] = await Promise.all([
-            investmentsStore.fetchPortfolioPreferences(),
-            investmentsStore.fetchSearchHistory(),
-            fetchAccounts(),
-        ]);
+        const preferences = await investmentsStore.fetchPortfolioPreferences();
 
         benchmarkSymbol.value =
             preferences?.defaultBenchmarkSymbol || "SPY";
@@ -2087,13 +2103,20 @@ onMounted(async () => {
             alertsEnabled: preferences?.alertsEnabled ?? true,
         };
         await loadPortfolioData();
-        await loadAccountComparison();
-        restoreComparisonSelectionFromQuery();
     } catch (error) {
         console.error("Failed to load portfolio data:", error);
     } finally {
         initialLoading.value = false;
     }
+
+    // Account Comparison fires up to 2 requests per account and has its own
+    // loading indicator, so populate it without blocking initial paint.
+    accountsPromise
+        .then(() => loadAccountComparison())
+        .then(() => restoreComparisonSelectionFromQuery())
+        .catch((error) => {
+            console.error("Failed to load account comparison:", error);
+        });
 
     // If starting on scanner tab, also load scanner data
     if (activeTab.value === "scanner") {
@@ -2101,10 +2124,28 @@ onMounted(async () => {
     }
 });
 
+// Keep activeTab in sync when navigated via ?tab=... (e.g. feature tour links)
+watch(
+    () => route.query.tab,
+    (urlTab) => {
+        const resolved =
+            urlTab === "analyzer"
+                ? "screener"
+                : validTabs.includes(urlTab)
+                  ? urlTab
+                  : null;
+        if (resolved && resolved !== activeTab.value) {
+            activeTab.value = resolved;
+        }
+    },
+);
+
 // Watch for tab changes to load scanner data and update URL
 watch(activeTab, async (newTab) => {
     // Update URL with current tab (replace to avoid cluttering browser history)
-    router.replace({ query: { ...route.query, tab: newTab } });
+    if (route.query.tab !== newTab) {
+        router.replace({ query: { ...route.query, tab: newTab } });
+    }
 
     if (newTab !== "holdings") {
         stopPricePolling();
@@ -2116,7 +2157,9 @@ watch(activeTab, async (newTab) => {
 
     if (newTab === "holdings") {
         await loadPortfolioData(); // cached — instant if still fresh
-        await loadAccountComparison();
+        loadAccountComparison().catch((error) => {
+            console.error("Failed to load account comparison:", error);
+        });
     }
 });
 
@@ -2297,6 +2340,14 @@ function setPortfolioPeriod(period) {
         loadPortfolioData({ periodOnly: true });
         loadAccountComparison();
     }, 200);
+}
+
+async function refreshPortfolioAlertsAfterDcaUpdate() {
+    try {
+        await investmentsStore.fetchPortfolioAlerts(buildPortfolioParams());
+    } catch (error) {
+        console.warn("Failed to refresh portfolio alerts after DCA update:", error);
+    }
 }
 
 async function savePortfolioSettings() {

@@ -8,6 +8,16 @@ const { summarizeUrlForLogging } = require('./logSanitizer');
 const AICliProvider = require('./aiCliProvider');
 const { resolveGeminiModel } = require('./geminiModels');
 
+const IMAGE_CAPABLE_PROVIDERS = Object.freeze([
+  'gemini',
+  'openai',
+  'claude',
+  'ollama',
+  'lmstudio',
+  'local',
+  'custom'
+]);
+
 const hasOwn = (object, property) => Object.prototype.hasOwnProperty.call(object, property);
 
 const resolveMaxTokens = (options, fallback) => {
@@ -30,14 +40,14 @@ class AIProvider {
    * @returns {Promise<string>} Generated text response
    */
   static async generateResponse(prompt, settings, options = {}) {
-    if (options.images?.length && !['gemini', 'openai', 'claude'].includes(settings.provider)) {
+    if (options.images?.length && !IMAGE_CAPABLE_PROVIDERS.includes(settings.provider)) {
       throw new Error('Screenshot analysis is unavailable for this provider');
     }
     try {
       return await this.generateProviderResponse(prompt, settings, options);
     } catch (error) {
-      if (options.images?.length && /image|vision|multimodal|media.?type|mime|content.?type|inline.?data/i.test(error.message)) {
-        const image_error = new Error('The configured AI model could not accept screenshots. Choose an image-capable Gemini, OpenAI, or Claude model in Settings. No application credits were charged.');
+      if (options.images?.length && /image|vision|multimodal|media.?type|mime|content.?type|inline.?data|mmproj/i.test(error.message)) {
+        const image_error = new Error('The configured AI model could not accept screenshots. Choose an image-capable model (such as Gemini, OpenAI, Claude, or a vision-capable Ollama, LM Studio, or OpenAI-compatible model) in Settings. No application credits were charged.');
         image_error.code = 'AI_IMAGE_INPUT_REJECTED';
         image_error.status = 400;
         throw image_error;
@@ -74,8 +84,20 @@ class AIProvider {
         return this.generateClaude(prompt, apiKey, modelName, options);
 
       case 'codex_cli':
-      case 'claude_cli':
+      case 'claude_cli': {
+        // Stored settings can outlive a role change. Check the actor at dispatch.
+        const db = require('../config/database');
+        const actor = settings.user_id && await db.query(
+          'SELECT role FROM users WHERE id = $1 AND is_active = TRUE',
+          [settings.user_id]
+        );
+        if (!['admin', 'owner'].includes(actor?.rows?.[0]?.role)) {
+          const error = new Error('Host CLI AI providers require an active admin or owner');
+          error.status = 403;
+          throw error;
+        }
         return AICliProvider.generateResponse(this.withInlineSystem(prompt, options), { provider, modelName });
+      }
 
       case 'lmstudio':
       case 'ollama':
@@ -342,5 +364,7 @@ class AIProvider {
     return !!apiKey;
   }
 }
+
+AIProvider.IMAGE_CAPABLE_PROVIDERS = IMAGE_CAPABLE_PROVIDERS;
 
 module.exports = AIProvider;

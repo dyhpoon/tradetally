@@ -357,10 +357,20 @@ class JobQueue {
           result = await this.processNewsEnrichment(data);
           break;
         case 'quality_backfill':
+        case 'quality_backfill_page':
           result = await this.processQualityBackfill(data);
           break;
         case 'mae_recalc':
           result = await this.processMAERecalc(data);
+          break;
+        case 'option_reclassification':
+          result = await require('../services/optionReclassification').reclassify(data.userId);
+          break;
+        case 'tradingview_side_repair':
+          result = await require('../services/tradingViewSideRepair').repair(data.userId);
+          break;
+        case 'position_repair':
+          result = await this.processPositionRepair(data.userId);
           break;
         case 'r_value_backfill':
           result = await this.processRValueBackfill(data);
@@ -463,7 +473,9 @@ class JobQueue {
         // manual bulk edit) lack manual_override, so they fall through to
         // the UPDATE below, whose `manual_override = false` write condition
         // is the authoritative guard.
-        if (trade && !trade.manual_override && (!trade.strategy || trade.strategy === 'day_trading' ||
+        // A trade with no entry price has no real hold time to classify.
+        if (trade && !trade.manual_override && trade.entry_price !== null &&
+            (!trade.strategy || trade.strategy === 'day_trading' ||
             (trade.classification_metadata && JSON.parse(trade.classification_metadata).needsFullClassification))) {
           
           const classification = await Trade.classifyTradeStrategyWithAnalysis(trade);
@@ -650,25 +662,35 @@ class JobQueue {
    */
   async processQualityBackfill(data) {
     const tradeQualityService = require('../services/tradeQuality.service');
-    const { userId, batchSize = 10, maxTrades = null } = data;
+    // Without maxTrades the whole history is covered, one page per job, so a
+    // long history does not hold up the rest of the queue. regradeOnly limits
+    // the work to trades that already have a grade. Both run as
+    // quality_backfill_page, so a pending page never stands in for the full
+    // backfill that other repairs queue.
+    const { userId, batchSize = 10, maxTrades = null, regradeOnly = false, cursorDate = null, cursorId = null } = data;
     const staleQualityCondition = tradeQualityService.getStaleQualityCondition();
-    const tradeLimit = parseInt(maxTrades, 10);
+    const cappedLimit = parseInt(maxTrades, 10);
+    const paged = !(cappedLimit > 0);
+    const tradeLimit = paged ? 100 : cappedLimit;
 
     logger.logImport(`Starting quality backfill for user ${userId}`);
 
     // Get trades that need quality grading
     const tradesQuery = `
       SELECT id, symbol, entry_time, entry_price, side, news_sentiment,
-             instrument_type, underlying_symbol, strike_price, expiration_date, option_type
+             instrument_type, underlying_symbol, strike_price, expiration_date, option_type,
+             quality_grade, quality_metrics, trade_date::text AS trade_day
       FROM trades
       WHERE user_id = $1
         AND ${staleQualityCondition}
         AND (instrument_type IS NULL OR instrument_type != 'future')
-      ORDER BY trade_date DESC
-      ${Number.isInteger(tradeLimit) && tradeLimit > 0 ? `LIMIT ${tradeLimit}` : ''}
+        ${regradeOnly ? 'AND quality_grade IS NOT NULL' : ''}
+        ${cursorId ? 'AND (trade_date, id) < ($2::date, $3::uuid)' : ''}
+      ORDER BY trade_date DESC, id DESC
+      LIMIT ${tradeLimit}
     `;
 
-    const result = await db.query(tradesQuery, [userId]);
+    const result = await db.query(tradesQuery, cursorId ? [userId, cursorDate, cursorId] : [userId]);
     const trades = result.rows;
 
     logger.logImport(`Found ${trades.length} trades to grade for quality`);
@@ -698,7 +720,13 @@ class JobQueue {
             }
           );
 
-          if (quality && (quality.grade || quality.metrics)) {
+          // A failed market-data request must not replace a grade that had
+          // more to go on. The trade stays stale, so a later run retries it.
+          const known = trade.quality_grade && trade.quality_metrics?.missingMetrics;
+          const lostData = Array.isArray(known)
+            && quality?.metrics?.missingMetrics?.some(metric => !known.includes(metric));
+
+          if (!lostData && quality && (quality.grade || quality.metrics)) {
             // Update trade with quality data, including partial metrics when
             // coverage is insufficient so a later threshold change can re-grade.
             await db.query(
@@ -724,6 +752,13 @@ class JobQueue {
       if (i + batchSize < trades.length) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
+    }
+
+    if (graded) await require('../services/analyticsCache').invalidate(userId);
+    if (paged && trades.length === tradeLimit) {
+      const last = trades[trades.length - 1];
+      await this.addJob('quality_backfill_page',
+        { userId, batchSize, regradeOnly, cursorDate: last.trade_day, cursorId: last.id }, 5, userId);
     }
 
     logger.logImport(`Quality backfill completed: ${graded} graded, ${skipped} skipped`);
@@ -766,12 +801,17 @@ class JobQueue {
    * number of newly created/imported trades).
    */
   async enqueueMAERecalc(userId, { batchSize = 5, maxTrades = 50, importId = null, includePostExit = false } = {}) {
-    // Only the generic user-wide sweep dedupes; import-scoped jobs (importId /
-    // includePostExit) cover different work and always insert.
+    // Only the generic user-wide root sweep dedupes; import-scoped jobs and
+    // already-paginated cursor follow-ups cover different work.
     if (!importId && !includePostExit) {
       const existing = await db.query(
         `SELECT 1 FROM job_queue
-         WHERE type = 'mae_recalc' AND user_id = $1 AND status = 'pending'
+         WHERE type = 'mae_recalc'
+           AND user_id = $1
+           AND status = 'pending'
+           AND (data->>'importId') IS NULL
+           AND (data->'tradeIds') IS NULL
+           AND (data->>'cursorId') IS NULL
          LIMIT 1`,
         [userId]
       );
@@ -782,12 +822,36 @@ class JobQueue {
     return this.addJob('mae_recalc', { userId, batchSize, maxTrades, importId, includePostExit }, 4, userId);
   }
 
+  // Each step stands alone: a failure in one must not keep the owner from
+  // hearing about what is left. The job still fails, so it is retried.
+  async processPositionRepair(user_id) {
+    let failure;
+    const repaired = await require('../services/positionRepair').repair(user_id).catch(error => { failure = error; });
+    const { open } = await require('../services/splitPositions').applyToTrades({ user_id });
+    const { flagged, waiting } = await require('../services/tradeReview').review(user_id, { unresolved: open.filter(item => !item.failed) });
+    if (failure) throw failure;
+    return { ...repaired, flagged, waiting: waiting + open.filter(item => item.failed).length };
+  }
+
   async processMAERecalc(data) {
     const MAEEstimator = require('./maeEstimator');
     const AnalyticsCache = require('../services/analyticsCache');
     const { resolvePostExitWindow } = require('./postExitWindow');
     const TierService = require('../services/tierService');
-    const { userId, batchSize = 5, maxTrades = 50, importId = null, includePostExit = false } = data;
+    const {
+      userId,
+      batchSize = 5,
+      maxTrades = 50,
+      importId = null,
+      tradeIds = null,
+      includePostExit = false,
+      cursorEntryTime = null,
+      cursorId = null,
+      batchesRun = 0,
+      maxBatches = 20,
+      consecutiveEmptyBatches = 0,
+      maxEmptyBatches = 4
+    } = data;
 
     // MAE/MFE is a Pro feature and every recalc hits market-data APIs, so
     // stop (without re-enqueueing) for users who are not currently Pro.
@@ -797,6 +861,8 @@ class JobQueue {
       return { message: 'MAE recalc skipped: user is not Pro', skipped: true };
     }
 
+    const limit = Math.max(1, parseInt(maxTrades, 10) || 50);
+
     // Post-exit windows are only computed when the enqueue site asks for them
     // (import backfill scoped by importId). A user-wide post-exit sweep would
     // fire candle-API calls for every historical trade that predates the
@@ -805,27 +871,46 @@ class JobQueue {
     let pendingCondition = `
       user_id = $1
       AND entry_time IS NOT NULL AND exit_time IS NOT NULL
+      AND exit_time > entry_time
       AND entry_price IS NOT NULL AND exit_price IS NOT NULL
+      AND entry_price > 0 AND exit_price > 0
       AND pnl IS NOT NULL
+      AND instrument_type IS DISTINCT FROM 'option'
     `;
     if (importId) {
       params.push(importId);
       pendingCondition += ` AND import_id = $${params.length}`;
     }
+    // A repair names its trades, so it can redo post-exit values for those
+    // without sweeping the user's whole history.
+    if (tradeIds) {
+      params.push(tradeIds);
+      pendingCondition += ` AND id = ANY($${params.length}::uuid[])`;
+    }
     pendingCondition += includePostExit
       ? ` AND (mae IS NULL OR mfe IS NULL OR post_exit_mae IS NULL OR post_exit_mfe IS NULL)`
       : ` AND (mae IS NULL AND mfe IS NULL)`;
 
+    // Keyset pagination prevents un-enrichable newest trades (delisted tickers,
+    // expired intraday candle windows) from blocking older enrichable trades.
+    let pageCondition = pendingCondition;
+    const pageParams = [...params];
+    if (cursorEntryTime && cursorId) {
+      const timeIdx = pageParams.push(cursorEntryTime);
+      const idIdx = pageParams.push(cursorId);
+      pageCondition += ` AND (entry_time < $${timeIdx} OR (entry_time = $${timeIdx} AND id < $${idIdx}))`;
+    }
+
     const result = await db.query(
       `SELECT id, symbol, entry_time, exit_time, entry_price, exit_price, side,
               pnl, commission, fees, quantity, instrument_type, point_value,
-              underlying_asset, contract_size, mae, mfe,
+              underlying_asset, contract_size, executions, split_adjusted, mae, mfe,
               post_exit_mae, post_exit_mfe, post_exit_window_override_minutes
        FROM trades
-       WHERE ${pendingCondition}
-       ORDER BY entry_time DESC
-       LIMIT ${parseInt(maxTrades, 10) || 50}`,
-      params
+       WHERE ${pageCondition}
+       ORDER BY entry_time DESC, id DESC
+       LIMIT ${limit}`,
+      pageParams
     );
     const trades = result.rows;
 
@@ -887,15 +972,37 @@ class JobQueue {
       await AnalyticsCache.invalidate(userId);
     }
 
-    // Continue in a follow-up job while progress is being made
-    if (updated > 0) {
+    // Advance past this page with a keyset cursor so un-enrichable trades never
+    // block older trades or get re-attempted in the same sweep.
+    const nextBatchesRun = batchesRun + 1;
+    const nextEmptyBatches = updated > 0 ? 0 : consecutiveEmptyBatches + 1;
+    if (trades.length === limit && nextBatchesRun < maxBatches && nextEmptyBatches < maxEmptyBatches) {
+      const lastTrade = trades[trades.length - 1];
+      const nextParams = [...params, lastTrade.entry_time, lastTrade.id];
+      const nextTimeIdx = params.length + 1;
+      const nextIdIdx = params.length + 2;
       const remaining = await db.query(
-        `SELECT COUNT(*)::int AS n FROM trades WHERE ${pendingCondition}`,
-        params
+        `SELECT COUNT(*)::int AS n FROM trades
+         WHERE ${pendingCondition}
+           AND (entry_time < $${nextTimeIdx} OR (entry_time = $${nextTimeIdx} AND id < $${nextIdIdx}))`,
+        nextParams
       );
       if (remaining.rows[0].n > 0) {
-        await this.addJob('mae_recalc', { userId, batchSize, maxTrades, importId, includePostExit }, 4, userId);
-        logger.logImport(`MAE recalc: ${remaining.rows[0].n} trades remaining for user ${userId}, re-enqueued`);
+        await this.addJob('mae_recalc', {
+          userId,
+          batchSize,
+          maxTrades: limit,
+          importId,
+          tradeIds,
+          includePostExit,
+          cursorEntryTime: lastTrade.entry_time,
+          cursorId: lastTrade.id,
+          batchesRun: nextBatchesRun,
+          maxBatches,
+          consecutiveEmptyBatches: nextEmptyBatches,
+          maxEmptyBatches
+        }, 4, userId);
+        logger.logImport(`MAE recalc: ${remaining.rows[0].n} older trades remaining for user ${userId}, enqueued next page`);
       }
     }
 
@@ -914,7 +1021,13 @@ class JobQueue {
   async processRevengeAnalysis(data) {
     const BehavioralAnalyticsServiceV2 = require('../services/behavioralAnalyticsServiceV2');
     const AchievementService = require('../services/achievementService');
+    const TierService = require('../services/tierService');
     const { userId } = data;
+
+    // A user who left Pro after the job was queued cannot see the results.
+    if (!(await TierService.hasFeatureAccess(userId, 'behavioral_analytics'))) {
+      return { message: 'Revenge analysis skipped: user is not Pro', skipped: true };
+    }
 
     const analysis = await BehavioralAnalyticsServiceV2.analyzeHistoricalTradesV2(userId, {}, { keepAlerts: true });
     const awarded = await AchievementService.checkAndAwardAchievements(userId, { skipRevengeAnalysis: true });

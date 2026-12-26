@@ -16,9 +16,12 @@ const AITraderContext = require('../aiTraderContext');
 const AICurrency = require('../aiCurrency');
 const Diary = require('../../models/Diary');
 const Account = require('../../models/Account');
+const db = require('../../config/database');
 const Playbook = require('../../models/Playbook');
 const { computeUnrealized } = require('../openPositionPricing');
 const { fxUsd, tradeBaseCurrency } = require('../../utils/tradeFx');
+const { getReportTimezone } = require('../../utils/tradeDay');
+const { isNoLossProfitFactor } = require('../../utils/profitFactor');
 const { hasScope } = require('../../utils/apiScopes');
 
 const DATE_PATTERN = '^\\d{4}-\\d{2}-\\d{2}$';
@@ -228,7 +231,7 @@ function summarizeTrade(trade, ctx, { notesChars = LIST_NOTES_CHARS } = {}) {
     underlying_symbol: trade.underlying_symbol || null,
     instrument_type: trade.instrument_type || 'stock',
     side: trade.side,
-    quantity: round(trade.quantity, 6),
+    quantity: round(trade.quantity, 8),
     entry_time: localDateTime(trade.entry_time, ctx.timezone),
     exit_time: localDateTime(trade.exit_time, ctx.timezone),
     trade_date: isoDate(trade.trade_date),
@@ -252,7 +255,7 @@ function summarizeExecution(execution, ctx) {
   const rawTime = execution.datetime || execution.entryTime || execution.entry_time || execution.timestamp || null;
   return {
     action: execution.action || execution.side || null,
-    quantity: round(execution.quantity, 6),
+    quantity: round(execution.quantity, 8),
     price: round(execution.price ?? execution.entryPrice ?? execution.entry_price, 6),
     time: rawTime ? localDateTime(rawTime, ctx.timezone) || String(rawTime) : null,
     fees: round(execution.fees ?? execution.commission, 2),
@@ -266,7 +269,7 @@ function summarizeExecution(execution, ctx) {
 
 /** The worst symbols by net P&L (analytics only returns the top ten). */
 async function loadLosingSymbols(userId, filters) {
-  const where = await AIChatTradeQuery.buildWhere(userId, filters);
+  const where = await AIChatTradeQuery.buildWhere(userId, filters, await getReportTimezone(userId));
   if (!where) return [];
   const values = [...where.values, 5];
   return AIChatTradeQuery.safeRows('MCP losing symbols', `
@@ -323,7 +326,7 @@ async function getPerformanceSummary(args, ctx) {
     average_loss: money(ctx, summary.avgLoss),
     best_trade: money(ctx, summary.bestTrade),
     worst_trade: money(ctx, summary.worstTrade),
-    profit_factor: profitFactor >= 999 ? null : round(profitFactor),
+    profit_factor: isNoLossProfitFactor(profitFactor) ? null : round(profitFactor),
     max_drawdown: money(ctx, summary.maxDrawdown),
     best_day: money(ctx, summary.maxDailyGain),
     worst_day: money(ctx, summary.maxDailyLoss),
@@ -516,6 +519,7 @@ async function getBehavioralInsights(args, ctx) {
     })
   ]);
 
+  const afterWins = behavior?.after_wins;
   const result = {
     currency: ctx.currency.code,
     timezone: ctx.timezone,
@@ -529,12 +533,16 @@ async function getBehavioralInsights(args, ctx) {
       average_window_minutes: round(behavior.revenge.avg_window_minutes, 1),
       last_event: behavior.revenge.last_event
     } : null,
-    overconfidence: behavior?.overconfidence ? {
-      events: behavior.overconfidence.events,
-      average_streak_length: round(behavior.overconfidence.avg_streak_length, 1),
-      average_size_increase_percent: round(behavior.overconfidence.avg_size_increase_pct, 1),
-      ended_in_loss: behavior.overconfidence.ended_in_loss,
-      last_event: behavior.overconfidence.last_event
+    size_after_wins: afterWins ? {
+      window_days: afterWins.window_days,
+      wins_in_a_row: afterWins.streak_length,
+      trades: afterWins.trade_count,
+      other_trades: afterWins.other_count,
+      size_vs_usual: round(afterWins.size_ratio),
+      other_size_vs_usual: round(afterWins.other_size_ratio),
+      size_difference: { evidence: afterWins.strength, direction: afterWins.direction },
+      result_difference: { evidence: afterWins.result.strength, direction: afterWins.result.direction },
+      net_pnl: afterWins.result.strength === 'none' ? null : money(ctx, afterWins.net_pnl_usd)
     } : null,
     active_streak: behavior?.active_streak ? {
       type: behavior.active_streak.type,
@@ -558,8 +566,12 @@ async function getBehavioralInsights(args, ctx) {
 
   const parts = [];
   if (result.patterns.length) parts.push(`Patterns in the last ${result.behavior_window_days} days: ${result.patterns.map(p => `${p.type} x${p.occurrences}`).join(', ')}.`);
-  if (result.revenge_trading) parts.push(`Revenge trading: ${result.revenge_trading.events} events, ${ctx.currency.format(result.revenge_trading.total_additional_loss)} additional loss.`);
-  if (result.overconfidence) parts.push(`Overconfidence after win streaks: ${result.overconfidence.events} events, ${result.overconfidence.ended_in_loss} ended in a loss.`);
+  if (result.revenge_trading) parts.push(`Revenge trading: ${result.revenge_trading.events} events, net ${ctx.currency.format(result.revenge_trading.total_additional_loss)} on the follow-up trades.`);
+  if (result.size_after_wins) {
+    const after = result.size_after_wins;
+    const describe = ({ evidence, direction }) => (evidence === 'none' ? 'no clear difference' : `${direction}${evidence === 'weak' ? ' (tentative)' : ''}`);
+    parts.push(`After ${after.wins_in_a_row} or more wins in a row (last ${after.window_days} days, ${after.trades} trades against ${after.other_trades} others): position size ${describe(after.size_difference)}, average result ${describe(after.result_difference)}.`);
+  }
   if (result.active_streak) parts.push(`Current ${result.active_streak.type} streak: ${result.active_streak.length} trades.`);
   if (result.habits) parts.push(`Habits (last ${result.habits.window_days} days): ${result.habits.trades_per_week ?? 'n/a'} trades/week, stop recorded on ${result.habits.stop_loss_usage_percent ?? 'n/a'}% of trades, median hold ${result.habits.median_hold_minutes ?? 'n/a'} min.`);
   const text = parts.length ? parts.join('\n') : 'No behavioral patterns have been detected yet. Behavioral analysis needs a history of closed trades.';
@@ -588,7 +600,7 @@ async function getOpenPositions(args, ctx) {
       : { unrealizedPnl: null, unrealizedPnlPercent: null };
     return {
       ...summary,
-      quantity: round(openQuantity, 6),
+      quantity: round(openQuantity, 8),
       // The converted copy carries current_price in display currency.
       last_price: lastPrice !== null ? round(converted.current_price, 6) : null,
       last_price_time: lastPrice !== null ? localDateTime(row.current_price_updated_at, ctx.timezone) : null,
@@ -664,19 +676,49 @@ async function getCalendarPnl(args, ctx) {
   return { text, structured: result };
 }
 
+/**
+ * Saved accounts first, then account identifiers that only exist on imported
+ * trades (no user_accounts row), so every value the account filter accepts is
+ * listed.
+ */
+async function listAccounts(userId) {
+  const [saved, fromTrades] = await Promise.all([
+    Account.findByUser(userId).catch(() => []),
+    Promise.resolve().then(() => db.query(
+      `SELECT account_identifier, MAX(broker) AS broker, COUNT(*) AS trade_count
+         FROM trades
+        WHERE user_id = $1 AND account_identifier IS NOT NULL AND account_identifier <> ''
+        GROUP BY account_identifier
+        ORDER BY COUNT(*) DESC`,
+      [userId]
+    )).then(result => result?.rows || []).catch(() => [])
+  ]);
+
+  const accounts = saved
+    .filter(account => account.account_identifier)
+    .map(account => ({
+      name: account.account_name || null,
+      identifier: account.account_identifier,
+      broker: account.broker || null,
+      trades: Number(account.trade_count) || 0
+    }));
+  const seen = new Set(accounts.map(account => account.identifier));
+  for (const row of fromTrades) {
+    if (seen.has(row.account_identifier)) continue;
+    seen.add(row.account_identifier);
+    accounts.push({
+      name: null,
+      identifier: row.account_identifier,
+      broker: row.broker || null,
+      trades: Number(row.trade_count) || 0
+    });
+  }
+  return accounts.slice(0, 50);
+}
+
 async function getTradingVocabulary(args, ctx) {
   const known = await AIChatTradeQuery.getKnownTerms(ctx.userId);
-  const accounts = hasScope(ctx.scopes, 'accounts:read')
-    ? (await Account.findByUser(ctx.userId).catch(() => []))
-      .filter(account => account.account_identifier)
-      .slice(0, 50)
-      .map(account => ({
-        name: account.account_name || null,
-        identifier: account.account_identifier,
-        broker: account.broker || null,
-        trades: Number(account.trade_count) || 0
-      }))
-    : null;
+  const accounts = hasScope(ctx.scopes, 'accounts:read') ? await listAccounts(ctx.userId) : null;
 
   const result = {
     timezone: ctx.timezone,
@@ -774,7 +816,7 @@ const TOOLS = [
   {
     name: 'get_behavioral_insights',
     title: 'Behavioral insights',
-    description: 'Behavioral patterns TradeTally detected in the last 90 days (revenge trading, overconfidence after win streaks, overtrading and other patterns), the current win/loss streak, and observed habits such as trades per week, stop-loss usage and most active hours.',
+    description: 'Behavioral patterns TradeTally detected in the last 90 days (such as revenge trading), whether position size and results change after a run of wins over the last year, the current win/loss streak, and observed habits such as trades per week, stop-loss usage and most active hours.',
     scope: 'analytics:read',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: getBehavioralInsights

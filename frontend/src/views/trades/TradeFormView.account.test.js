@@ -29,6 +29,7 @@ vi.mock('@/services/api', () => ({
 import TradeFormView from './TradeFormView.vue'
 import BaseSelect from '@/components/common/BaseSelect.vue'
 import { useGlobalAccountFilter, UNSORTED_ACCOUNT } from '@/composables/useGlobalAccountFilter'
+import { pick, selectHandle, optionsOf, selectedValue } from '@/test/baseSelect'
 
 describe('manual trade account assignment', () => {
   let wrapper
@@ -124,7 +125,7 @@ describe('manual trade account assignment', () => {
     })
     await mountForm()
     for (const [unit, expected] of [['r', fixture.r], ['points', fixture.points], ['dollars', fixture.dollars], ['r', fixture.r]]) {
-      await wrapper.get('#excursion_unit').setValue(unit)
+      await pick(wrapper, '#excursion_unit', unit)
       expect(Number(wrapper.get('#mfe').element.value)).toBeCloseTo(expected, 8)
       expect(Number(wrapper.get('#postExitMfe').element.value)).toBeCloseTo(expected, 8)
       expect(wrapper.get('#postExitMae').element.value).toBe('')
@@ -138,10 +139,27 @@ describe('manual trade account assignment', () => {
     }))
   })
 
+  it('saves a synced close-only trade without demanding an entry price', async () => {
+    mocks.route.params = { id: 'trade-1' }
+    mocks.fetchTrade.mockResolvedValue({
+      id: 'trade-1', symbol: 'CCL', side: 'long', instrument_type: 'option',
+      underlying_symbol: 'CCL', option_type: 'put', strike_price: 22, expiration_date: '2027-01-15',
+      entry_time: '2026-12-01T09:30:00Z', entry_price: null, exit_time: '2026-12-01T16:00:00Z', exit_price: 0.35,
+      quantity: 2, strategy: '', account_identifier: '****6987',
+      executions: [{ datetime: '2026-12-01T16:00:00Z', price: 0.35, quantity: 2, action: 'sell', type: 'exit', orderId: '6001' }]
+    })
+    await mountForm()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.updateTrade).toHaveBeenLastCalledWith('trade-1', expect.objectContaining({
+      entryPrice: null, quantity: 2, exitPrice: 0.35
+    }))
+  })
+
   it('disables R entry until a stop defines positive risk', async () => {
     mocks.route.params = { id: 'trade-1' }
     await mountForm()
-    expect(wrapper.get('#excursion_unit option[value="r"]').element.disabled).toBe(true)
+    expect(optionsOf(wrapper, '#excursion_unit').find(option => option.value === 'r').disabled).toBe(true)
   })
 
 })

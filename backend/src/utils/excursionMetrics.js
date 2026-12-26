@@ -1,4 +1,4 @@
-const { getFuturesPointValue, extractUnderlyingFromFuturesSymbol } = require('./futuresUtils');
+const { getFuturesPointValue, resolveFuturesRoot } = require('./futuresUtils');
 const { normalizeConfig } = require('./breakeven');
 
 function parseNumeric(value) {
@@ -10,12 +10,7 @@ function parseNumeric(value) {
 function resolveMultiplier(trade) {
   const instrumentType = trade.instrument_type || trade.instrumentType || 'stock';
 
-  if (instrumentType === 'future') {
-    const stored = parseNumeric(trade.point_value ?? trade.pointValue);
-    if (stored != null && stored > 0) return stored;
-    const underlying = trade.underlying_asset || trade.underlyingAsset || extractUnderlyingFromFuturesSymbol(trade.symbol);
-    return getFuturesPointValue(underlying);
-  }
+  if (instrumentType === 'future' || instrumentType === 'futures') return resolvePointValue(trade);
 
   if (instrumentType === 'option') {
     const contractSize = parseNumeric(trade.contract_size ?? trade.contractSize);
@@ -26,10 +21,10 @@ function resolveMultiplier(trade) {
 }
 
 function resolvePointValue(trade) {
-  if ((trade.instrument_type || trade.instrumentType) !== 'future') return null;
+  if (!['future', 'futures'].includes(trade.instrument_type || trade.instrumentType)) return null;
   const stored = parseNumeric(trade.point_value ?? trade.pointValue);
   if (stored != null && stored > 0) return stored;
-  const underlying = trade.underlying_asset || trade.underlyingAsset || extractUnderlyingFromFuturesSymbol(trade.symbol);
+  const underlying = trade.underlying_asset || trade.underlyingAsset || resolveFuturesRoot(trade.symbol);
   return getFuturesPointValue(underlying);
 }
 
@@ -67,40 +62,6 @@ function toR(value, riskAmount) {
   const risk = parseNumeric(riskAmount);
   if (dollars == null || risk == null || risk <= 0) return null;
   return dollars / risk;
-}
-
-function isLegacyFuturesPointExcursion(trade, capturedMove = capturedMoveDollars(trade)) {
-  const instrumentType = trade.instrument_type || trade.instrumentType || 'stock';
-  if (instrumentType !== 'future') return false;
-
-  const quantity = Math.abs(parseNumeric(trade.quantity) || 0);
-  const pointValue = resolvePointValue(trade);
-  const scale = quantity * (pointValue || 0);
-  if (quantity <= 0 || !pointValue || pointValue <= 0 || scale <= 1 || !capturedMove || capturedMove <= 0) {
-    return false;
-  }
-
-  const candidates = [
-    parseNumeric(trade.mfe),
-    parseNumeric(trade.post_exit_mfe ?? trade.postExitMfe)
-  ].filter(value => value != null && value > 0);
-
-  return candidates.some(value =>
-    value < capturedMove - 0.005 &&
-    value * scale >= capturedMove - 0.005
-  );
-}
-
-function normalizeExcursionValue(value, trade, legacyPointUnits = isLegacyFuturesPointExcursion(trade)) {
-  const numeric = parseNumeric(value);
-  if (numeric == null) return null;
-  if (!legacyPointUnits) return numeric;
-
-  const quantity = Math.abs(parseNumeric(trade.quantity) || 0);
-  const pointValue = resolvePointValue(trade);
-  if (quantity <= 0 || !pointValue || pointValue <= 0) return numeric;
-
-  return numeric * quantity * pointValue;
 }
 
 function breakevenToleranceDollars(trade, breakevenConfig) {
@@ -150,11 +111,10 @@ function classifyOutcome(trade, breakevenConfig = { default: 0, byUnderlying: {}
 
 function buildExcursionMetrics(trade, riskAmount, breakevenConfig = { default: 0, byUnderlying: {} }) {
   const capturedMove = capturedMoveDollars(trade);
-  const legacyPointUnits = isLegacyFuturesPointExcursion(trade, capturedMove);
-  const mae = normalizeExcursionValue(trade.mae, trade, legacyPointUnits);
-  const mfe = normalizeExcursionValue(trade.mfe, trade, legacyPointUnits);
-  const postExitMae = normalizeExcursionValue(trade.post_exit_mae ?? trade.postExitMae, trade, legacyPointUnits);
-  const postExitMfe = normalizeExcursionValue(trade.post_exit_mfe ?? trade.postExitMfe, trade, legacyPointUnits);
+  const mae = parseNumeric(trade.mae);
+  const mfe = parseNumeric(trade.mfe);
+  const postExitMae = parseNumeric(trade.post_exit_mae ?? trade.postExitMae);
+  const postExitMfe = parseNumeric(trade.post_exit_mfe ?? trade.postExitMfe);
   const bestMfe = Math.max(
     mfe || 0,
     postExitMfe || 0,
@@ -180,7 +140,6 @@ function buildExcursionMetrics(trade, riskAmount, breakevenConfig = { default: 0
     missed_after_exit: missedAfterExit,
     exit_efficiency: exitEfficiency,
     gross_pnl: grossPnl(trade),
-    legacy_point_units: legacyPointUnits,
     outcome,
     is_winner: outcome === 'winner' || outcome === 'partial_winner',
     mae_points: toFuturesPoints(mae, trade),
@@ -207,11 +166,10 @@ module.exports = {
   capturedMoveDollars,
   classifyOutcome,
   grossPnl,
-  isLegacyFuturesPointExcursion,
-  normalizeExcursionValue,
   parseNumeric,
   resolveMultiplier,
   resolvePointValue,
+  signedPriceMove,
   toFuturesPoints,
   toR
 };

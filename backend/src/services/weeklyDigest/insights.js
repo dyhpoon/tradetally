@@ -1,5 +1,8 @@
 const db = require('../../config/database');
 const { fxUsd } = require('../../utils/tradeFx');
+const { tradeDaySql } = require('../../utils/tradeDay');
+const { breakevenPredicateFromSettings } = require('../../utils/breakeven');
+const { reportingAccountSql } = require('../../utils/reportingAccounts');
 
 const THRESHOLDS = {
   // Fraction of total losses concentrated in a single symbol to call it "dominant".
@@ -12,16 +15,41 @@ const THRESHOLDS = {
   SCALPING_MIN_TRADES: 10,
 };
 
+// Window predicate shared with aiRecap: a trade is in the week when its final
+// exit day in the trader's timezone (`tzExpr`) falls between $startParam and
+// $endParam, the same day the Dashboard and Calendar show it on. The exit_time
+// bounds only let Postgres use the exit_time index; they are wider than any
+// timezone offset.
+function weekWindowSql(tzExpr, startParam = '$1', endParam = '$2') {
+  return `(
+        (t.exit_time >= (${startParam}::date - 2)::timestamptz AND t.exit_time < (${endParam}::date + 2)::timestamptz)
+        OR (t.exit_time IS NULL AND t.trade_date >= ${startParam}::date AND t.trade_date <= ${endParam}::date)
+      )
+      AND ${tradeDaySql('t', tzExpr)} >= ${startParam}::date
+      AND ${tradeDaySql('t', tzExpr)} <= ${endParam}::date`;
+}
+
 async function fetchWeeklyAggregates(startDate, endDate, { bypassMarketingConsent = false } = {}) {
   const consentFilter = bypassMarketingConsent ? '' : 'AND u.marketing_consent = true';
+  const breakeven = breakevenPredicateFromSettings({
+    gross: `(${fxUsd('pnl', 't')} + COALESCE(${fxUsd('commission', 't')}, 0) + COALESCE(${fxUsd('fees', 't')}, 0))`,
+    tickSize: 't.tick_size',
+    pointValue: 't.point_value',
+    quantity: 't.quantity',
+    underlying: 't.underlying_asset'
+  }, 'us');
   const query = `
-    WITH weekly_trades AS (
+    WITH valid_timezones AS (
+      SELECT DISTINCT name FROM pg_timezone_names
+    ),
+    weekly_trades AS (
       SELECT
         t.user_id,
         t.symbol,
         -- Normalized once here; every total, streak and per-symbol ranking
         -- below reads this CTE, and a digest can span currencies.
         ${fxUsd('pnl', 't')} AS pnl,
+        ${breakeven.is} AS is_breakeven,
         t.entry_time,
         t.exit_time,
         u.email,
@@ -32,11 +60,14 @@ async function fetchWeeklyAggregates(startDate, endDate, { bypassMarketingConsen
         ON u.id = t.user_id
        AND u.is_active = true
        ${consentFilter}
-      WHERE t.trade_date >= $1::date
-        AND t.trade_date <= $2::date
+      -- An unknown stored zone would fail the whole batch; report it in UTC.
+      LEFT JOIN valid_timezones vtz ON vtz.name = u.timezone
+      LEFT JOIN user_settings us ON us.user_id = u.id
+      WHERE ${weekWindowSql("COALESCE(vtz.name, 'UTC')")}
         AND t.exit_price IS NOT NULL
         AND t.pnl IS NOT NULL
         AND NOT COALESCE('sample' = ANY(t.tags), false)
+        AND ${reportingAccountSql('t')}
     ),
     per_user AS (
       SELECT
@@ -46,8 +77,8 @@ async function fetchWeeklyAggregates(startDate, endDate, { bypassMarketingConsen
         full_name,
         COUNT(*)::int AS trade_count,
         COALESCE(SUM(pnl), 0)::double precision AS total_pnl,
-        SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)::int AS win_count,
-        SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END)::int AS loss_count,
+        SUM(CASE WHEN pnl > 0 AND NOT is_breakeven THEN 1 ELSE 0 END)::int AS win_count,
+        SUM(CASE WHEN pnl < 0 AND NOT is_breakeven THEN 1 ELSE 0 END)::int AS loss_count,
         COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0)::double precision AS gross_wins,
         COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0)::double precision AS gross_losses,
         AVG(
@@ -234,6 +265,7 @@ function pickHighlight(agg, { startDate, endDate, frontendUrl }) {
 
 module.exports = {
   THRESHOLDS,
+  weekWindowSql,
   fetchWeeklyAggregates,
   pickHighlight,
 };

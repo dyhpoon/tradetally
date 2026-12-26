@@ -118,6 +118,18 @@ describe('FMP market data client', () => {
     jest.dontMock('../../src/utils/finnhubClient');
   });
 
+  test('forward yield uses annual dollars while trailing yield uses a fraction', async () => {
+    const fmp = require('../../src/utils/fmpClient');
+    const values = { '/quote': { price: '80' }, '/profile': { lastDividend: '2' }, '/ratios-ttm': { dividendYieldTTM: 0.03 } };
+    const request = jest.spyOn(fmp, 'makeRequest').mockImplementation(async path => [values[path] || {}]);
+    try {
+      const { metric } = await fmp.getBasicFinancials('ABC');
+      expect(metric).toMatchObject({ currentDividendYieldTTM: 3, dividendYieldIndicatedAnnual: 2.5 });
+    } finally {
+      request.mockRestore();
+    }
+  });
+
   test('normalizes quotes to Finnhub-compatible fields', async () => {
     const fmp = require('../../src/utils/fmpClient');
 
@@ -140,10 +152,21 @@ describe('FMP market data client', () => {
 
     const candles = await fmp.getStockCandles('AAPL', '1', 1735810200, 1735810260);
 
+    expect(require('../../src/utils/historicalPriceCache').insertCandles).not.toHaveBeenCalled();
     expect(candles).toHaveLength(2);
     expect(candles[0]).toMatchObject({ open: 199, high: 200, low: 198, close: 199.5, volume: 900 });
     expect(candles[0].time).toBe(Date.parse('2025-01-02T14:30:00.000Z') / 1000);
     expect(candles[0].time).toBeLessThan(candles[1].time);
+  });
+
+  test('persists daily FMP candles in the historical price cache', async () => {
+    const fmp = require('../../src/utils/fmpClient');
+    jest.spyOn(fmp, 'makeRequest').mockResolvedValueOnce([
+      { date: '2025-01-02', open: 199, high: 200, low: 198, close: 199.5, volume: 900 }
+    ]);
+    const candles = await fmp.getStockCandles('AAPL', 'D', 1735776000, 1735862400);
+    expect(require('../../src/utils/historicalPriceCache').insertCandles)
+      .toHaveBeenCalledWith('AAPL', candles, 'fmp');
   });
 
   test('strips TradingView exchange prefixes from FMP candle requests', async () => {

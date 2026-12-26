@@ -1,5 +1,5 @@
 jest.mock('@vercel/functions', () => ({ waitUntil: jest.fn() }));
-jest.mock('../../src/config/database', () => ({ query: jest.fn() }));
+jest.mock('../../src/config/database', () => ({ query: jest.fn(), connectSession: jest.fn() }));
 jest.mock('../../src/utils/imageProcessor', () => ({}));
 jest.mock('../../src/utils/imageStorage', () => ({}));
 jest.mock('../../src/utils/logger', () => ({ logImport: jest.fn(), logWarn: jest.fn(), logError: jest.fn() }));
@@ -31,6 +31,7 @@ const Trade = require('../../src/models/Trade');
 const { parseCSV } = require('../../src/utils/csvParser');
 const { waitUntil } = require('@vercel/functions');
 const originalEnv = process.env;
+const session = { query: jest.fn(), release: jest.fn() };
 
 function parsedTrades() {
   return {
@@ -55,6 +56,8 @@ beforeEach(() => {
   process.env = { ...originalEnv, SERVERLESS_RUNTIME: 'vercel' };
   delete process.env.VERCEL;
   jest.clearAllMocks();
+  db.connectSession.mockResolvedValue(session);
+  session.query.mockResolvedValue({ rows: [{ acquired: true }] });
   db.query.mockResolvedValue({ rows: [], rowCount: 1 });
   Trade.create.mockResolvedValue({ id: 'trade' });
   parseCSV.mockResolvedValue(parsedTrades());
@@ -84,6 +87,23 @@ test('acknowledges the upload and attaches the full import promise to the Vercel
   const completed = db.query.mock.calls.find(([sql]) => sql.includes("SET status = 'completed'"));
   expect(completed[0]).toContain("AND status = 'processing'");
   expect(completed[1].slice(0, 2)).toEqual([2, 0]);
+  expect(session.query).toHaveBeenCalledWith(expect.stringContaining('pg_advisory_unlock'), ['trade-import:user']);
+  expect(session.release).toHaveBeenCalledTimes(1);
+});
+
+test('rejects overlapping imports without waiting past the function deadline', async () => {
+  session.query.mockResolvedValueOnce({ rows: [{ acquired: false }] });
+  const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+
+  await controller.importTrades(request(), res, jest.fn());
+  await waitUntil.mock.calls[0][0];
+
+  expect(session.query).toHaveBeenCalledTimes(1);
+  expect(session.release).toHaveBeenCalledTimes(1);
+  expect(parseCSV).not.toHaveBeenCalled();
+  expect(db.query.mock.calls.some(([sql]) => sql.includes('unknown_csv_headers'))).toBe(false);
+  const failed = db.query.mock.calls.find(([sql]) => sql.includes("SET status = 'failed'"));
+  expect(failed[1][0].error).toContain('Another import is still running');
 });
 
 test('stops starting new rows at the deadline and reports partial counts without success', async () => {
@@ -103,6 +123,7 @@ test('stops starting new rows at the deadline and reports partial counts without
   const failed = db.query.mock.calls.find(([sql]) => sql.includes("SET status = 'failed'"));
   expect(failed[1][0].error).toContain('Some trades may already be saved');
   expect(failed[1].slice(2)).toEqual([1, 0]);
+  expect(session.release).toHaveBeenCalledTimes(1);
 });
 
 test('records a timeout while parsing is pending and prevents later trade writes', async () => {

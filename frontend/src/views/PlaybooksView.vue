@@ -17,6 +17,8 @@
       </div>
     </div>
 
+    <PlaybookStarter v-if="!loading" @use="useDraft" />
+
     <div v-if="loading && playbooks.length === 0" class="card">
       <div class="card-body py-12 text-center text-gray-500 dark:text-gray-400">
         Loading profiles...
@@ -99,8 +101,13 @@
           <div class="card-body">
             <div class="flex items-center justify-between mb-4">
               <h2 class="heading-card">Adherence Analytics</h2>
-              <router-link to="/trades" class="text-sm text-primary-700 hover:text-primary-800 dark:text-primary-400">
-                Review trades
+              <router-link
+                :to="{ path: '/trades', query: { playbook_review: 'unreviewed' } }"
+                class="text-sm text-primary-700 hover:text-primary-800 dark:text-primary-400"
+                data-testid="review-trades-link"
+              >
+                <template v-if="unreviewedTradeCount > 0">Review {{ unreviewedTradeCount }} unreviewed {{ unreviewedTradeCount === 1 ? 'trade' : 'trades' }}</template>
+                <template v-else>Review trades</template>
               </router-link>
             </div>
 
@@ -142,7 +149,7 @@
                     <td class="pr-4 font-medium text-gray-900 dark:text-white px-4 py-3">{{ row.name }}</td>
                     <td class="pr-4 px-4 py-3">{{ row.reviewed_trade_count }}</td>
                     <td class="pr-4 px-4 py-3">{{ formatPercent(row.win_rate || 0) }}</td>
-                    <td class="pr-4 px-4 py-3">{{ formatDecimal(row.profit_factor || 0) }}</td>
+                    <td class="pr-4 px-4 py-3" :title="profitFactorTitle(row.profit_factor)">{{ formatProfitFactor(row.profit_factor || 0) }}</td>
                     <td class="pr-4 px-4 py-3">{{ formatR(Number(row.avg_r || 0)) }}</td>
                     <td class="px-4 py-3">{{ formatDecimal(row.adherence_average || 0) }}</td>
                   </tr>
@@ -203,7 +210,7 @@
             </div>
           </div>
 
-          <form @submit.prevent="savePlaybook" class="space-y-6">
+          <form ref="editor" @submit.prevent="savePlaybook" class="space-y-6">
             <div class="grid gap-4 md:grid-cols-2">
               <div class="md:col-span-2">
                 <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Name</label>
@@ -421,12 +428,13 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import PlaybookStarter from '@/components/onboarding/PlaybookStarter.vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/services/api'
 import { useGlobalAccountFilter } from '@/composables/useGlobalAccountFilter'
 import { useNotification } from '@/composables/useNotification'
 import BaseSelect from '@/components/common/BaseSelect.vue'
-import { formatDecimal, formatPercent } from '@/utils/formatters'
+import { formatDecimal, formatPercent, formatProfitFactor, profitFactorTitle } from '@/utils/formatters'
 import { formatR } from '@/utils/rFormat'
 
 const { showSuccess, showError, showConfirmation } = useNotification()
@@ -580,6 +588,18 @@ const playbookAnalyticsMap = computed(() => {
   }, {})
 })
 
+const editor = ref(null)
+async function useDraft(draft) {
+  resetForm()
+  form.name = draft.name
+  form.description = draft.description
+  form.timeframe = draft.timeframe
+  form.requireStopLoss = draft.requireStopLoss
+  form.checklistItems = draft.rules.map(label => ({ ...createChecklistItem(), label, isRequired: true }))
+  await nextTick()
+  editor.value?.querySelector('input')?.focus()
+}
+
 function resetForm() {
   selectedPlaybookId.value = null
   requiredTagsInput.value = ''
@@ -650,7 +670,25 @@ function removeChecklistItem(index) {
 
 const { selectedAccount } = useGlobalAccountFilter()
 
+// Trades still waiting for a playbook review, shown on the "Review trades"
+// link. Same filter the link applies on the trade list (issue #435).
+const unreviewedTradeCount = ref(0)
+
+async function loadUnreviewedTradeCount() {
+  try {
+    const params = { playbook_review: 'unreviewed', limit: 1 }
+    if (selectedAccount.value) params.accounts = selectedAccount.value
+    const response = await api.get('/trades', { params })
+    const total = Number(response.data?.total)
+    unreviewedTradeCount.value = Number.isFinite(total) ? total : 0
+  } catch (error) {
+    console.warn('[PLAYBOOKS] Unreviewed trade count failed:', error.message)
+    unreviewedTradeCount.value = 0
+  }
+}
+
 async function loadData() {
+  loadUnreviewedTradeCount()
   try {
     loading.value = true
     const analyticsParams = {}

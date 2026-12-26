@@ -46,7 +46,7 @@ router.get('/overview', authenticate, analyticsController.getOverview);
  */
 router.get('/maemfe', authenticate, requirePro, analyticsController.getMAEMFE);
 router.get('/maemfe/trades', authenticate, requirePro, analyticsController.getMAEMFETrades);
-router.get('/what-if', authenticate, requirePro, analyticsController.getWhatIfSimulation);
+router.get('/monte-carlo', authenticate, requirePro, analyticsController.getMonteCarlo);
 
 /**
  * @swagger
@@ -117,6 +117,20 @@ router.get('/strategies', authenticate, requirePro, analyticsController.getStrat
  *         description: Hour of day performance statistics
  */
 router.get('/hours', authenticate, requirePro, analyticsController.getHourOfDayStats);
+
+/**
+ * @swagger
+ * /api/analytics/hours/assessment:
+ *   get:
+ *     summary: Statistical assessment of which hours to avoid or focus on
+ *     tags: [Analytics]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Per-hour bootstrap / FDR-adjusted verdicts (P&L and R)
+ */
+router.get('/hours/assessment', authenticate, requirePro, analyticsController.getHourOfDayAssessment);
 
 router.get('/calendar', authenticate, analyticsController.getCalendarData);
 router.get('/calendar/day', authenticate, analyticsController.getCalendarDayDetail);

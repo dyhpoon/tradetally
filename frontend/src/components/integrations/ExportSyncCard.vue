@@ -5,11 +5,18 @@
     data-tour="integration-export-sync"
   >
     <div class="card-body">
-      <h3 class="heading-card">Spreadsheet and Notion sync</h3>
-      <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-        Keep a Google Sheet or Notion database of your closed trades up to date. TradeTally adds new trades,
-        updates edited ones and removes deleted ones about every hour, and shortly after you change a trade.
-      </p>
+      <div class="flex items-start justify-between gap-4">
+        <div>
+          <h3 class="heading-card">Spreadsheet and Notion sync</h3>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            Keep a Google Sheet or Notion database of your closed trades up to date. TradeTally adds new trades,
+            updates edited ones and removes deleted ones about every hour, and shortly after you change a trade.
+          </p>
+        </div>
+        <CollapseToggle :open="open" label="Spreadsheet and Notion sync" controls="integrations-export-sync-body" @toggle="toggle" />
+      </div>
+
+      <div v-show="open" id="integrations-export-sync-body">
 
       <div
         v-if="banner"
@@ -106,23 +113,18 @@
               class="label"
             >Page to hold the TradeTally trades database</label>
             <div class="mt-1 flex flex-col gap-2 sm:flex-row">
-              <select
+              <BaseSelect
                 id="export-sync-notion-page"
                 v-model="selectedNotionPage"
-                class="input"
                 :disabled="notionPagesLoading"
-              >
-                <option value="" disabled>
-                  {{ notionPagesLoading ? 'Loading pages…' : (notionPages.length ? 'Choose a page' : 'No shared pages found') }}
-                </option>
-                <option
-                  v-for="page in notionPages"
-                  :key="page.id"
-                  :value="page.id"
-                >
-                  {{ page.title }}
-                </option>
-              </select>
+                :placeholder="notionPagesLoading ? 'Loading pages…' : (notionPages.length ? 'Choose a page' : 'No shared pages found')"
+                :clearable="false"
+                noun="pages"
+                empty-text="No shared pages found"
+                :options="notionPages"
+                value-key="id"
+                label-key="title"
+              />
               <button
                 type="button"
                 class="btn-primary"
@@ -141,13 +143,19 @@
           </div>
         </li>
       </ul>
+      </div>
     </div>
   </section>
 </template>
 
 <script setup>
+import BaseSelect from '@/components/common/BaseSelect.vue'
+import CollapseToggle from '@/components/common/CollapseToggle.vue'
+import { useCollapsibleSection } from '@/composables/useCollapsibleSection'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import api from '@/services/api'
+
+const { open, toggle } = useCollapsibleSection('integrations.export-sync')
 
 const PROVIDERS = [
   { id: 'google_sheets', name: 'Google Sheets' },

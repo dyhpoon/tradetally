@@ -1,48 +1,28 @@
 <template>
   <div class="content-wrapper py-8">
-    <div class="mb-8">
-      <h1 class="heading-page">Analytics</h1>
-      <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">
-        Analyze your trading performance and identify areas for improvement.
-      </p>
+    <StickyFilterBar
+      v-model:overlay-open="filterOverlayOpen"
+      :filters="filters"
+      :anchor="titleRowRef"
+      overlay
+    >
+      <TradeFilters :auto-apply-on-mount="false" @filter="handleFilter" />
+    </StickyFilterBar>
+
+    <div ref="titleRowRef" class="mb-6 flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 class="heading-page">Analytics</h1>
+        <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">
+          Analyze your trading performance and identify areas for improvement.
+        </p>
+      </div>
+      <FilterButton :open="filterOverlayOpen" :filters="filters" @click="filterOverlayOpen = true" />
     </div>
 
-    <!-- Onboarding card removed - Analytics is no longer in the tour flow -->
-
     <div class="space-y-8">
-      <!-- Filters: collapsed by default so the charts (the point of this
-           page) aren't pushed below the fold by a permanently open panel. -->
       <div class="card">
         <div class="card-body">
-          <button
-            type="button"
-            class="flex w-full items-center justify-between text-left"
-            :aria-expanded="filtersExpanded"
-            @click="filtersExpanded = !filtersExpanded"
-          >
-            <span class="inline-flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-white">
-              <FunnelIcon class="h-4 w-4 text-gray-500 dark:text-gray-400" />
-              Filters
-              <span
-                v-if="activeFilterCount > 0"
-                class="inline-flex h-5 min-w-[1.25rem] items-center justify-center rounded-full bg-primary-700 px-1.5 text-xs font-semibold text-white"
-              >{{ activeFilterCount }}</span>
-            </span>
-            <ChevronDownIcon
-              class="h-4 w-4 text-gray-500 transition-transform dark:text-gray-400"
-              :class="{ 'rotate-180': filtersExpanded }"
-            />
-          </button>
-
-          <div v-if="filtersExpanded" class="mt-4">
-            <!-- :auto-apply-on-mount="false" prevents the mount-time emit from
-                 double-fetching: loadData() already restores saved filters from
-                 localStorage and runs the full fetch batch via applyFilters(). -->
-            <TradeFilters :auto-apply-on-mount="false" @filter="handleFilter" />
-          </div>
-
-          <!-- Toolbar: display mode on the left, layout and AI actions on the right. -->
-          <div class="mt-4 border-t border-gray-200 dark:border-gray-700 pt-3 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
             <label class="inline-flex items-center gap-3 text-sm text-gray-700 dark:text-gray-300">
               <button
                 type="button"
@@ -103,6 +83,7 @@
       <ProUpgradePrompt
         v-else-if="showAIPanel && showProLock"
         variant="card"
+        feature="ai_analysis"
         description="Chat with the AI Trading Assistant about your performance, patterns, and areas to improve with TradeTally Pro."
       />
 
@@ -188,9 +169,20 @@
               />
             </template>
 
-            <!-- What-If Mistake Simulator -->
+            <!-- The What-If Simulator lives on the Behavioral page. This slot keeps
+                 its place in saved layouts and points there. -->
             <template v-else-if="element.id === 'what-if-simulator'">
-              <WhatIfSimulatorCard data-tour="what-if-simulator" :filter-params="whatIfFilterParams" />
+              <p v-if="isProUser || showProLock" class="text-sm text-gray-600 dark:text-gray-400" data-testid="what-if-simulator-link">
+                Test trading rules against your own history in the
+                <router-link :to="whatIfSimulatorRoute" class="font-medium text-primary-700 hover:text-primary-800 dark:text-primary-400">What-If Simulator</router-link>
+                on the Behavioral page.
+                <span v-if="showProLock" class="badge-primary ml-1">Pro</span>
+              </p>
+            </template>
+
+            <!-- Monte Carlo & Risk of Ruin -->
+            <template v-else-if="element.id === 'monte-carlo'">
+              <MonteCarloCard :filter-params="whatIfFilterParams" />
             </template>
 
             <!-- Performance Chart -->
@@ -222,6 +214,7 @@
             <template v-else-if="element.id === 'sector-performance'">
               <ProLockedSection
                 title="Sector Performance"
+                feature="advanced_analytics"
                 description="See how your trading performs across market sectors and industries with Pro."
               >
       <div class="card">
@@ -234,7 +227,7 @@
                      :class="showCompletionMessage ? 'text-green-700 dark:text-green-400' : 'text-yellow-600 dark:text-yellow-400'">
                   <span>
                     <MdiIcon v-if="showCompletionMessage" :icon="mdiCheckCircle" :size="16" class="mr-1 text-green-700 dark:text-green-400" />
-                    {{ showCompletionMessage ? 'All symbols processed!' : 'Processing symbols in background...' }}
+                    {{ showCompletionMessage ? 'All symbols processed!' : sectorRefreshPaused ? 'Automatic refresh paused' : 'Processing symbols in background...' }}
                   </span>
                   <span>{{ categorizationProgress.completed }}/{{ categorizationProgress.total }}</span>
                 </div>
@@ -422,6 +415,7 @@
             <template v-else-if="element.id === 'day-of-week'">
               <ProLockedSection
                 title="Performance by Day of Week"
+                feature="advanced_analytics"
                 description="Find your strongest and weakest trading days of the week with Pro."
               >
       <div class="card">
@@ -527,30 +521,13 @@
 
             <!-- News Sentiment Correlation Analytics -->
             <template v-else-if="element.id === 'news-sentiment'">
-      <div class="relative">
-        <!-- Pro Tier Overlay for Free Users -->
-        <div v-if="isFreeTier" class="absolute inset-0 z-10 flex items-center justify-center bg-white/60 dark:bg-gray-900/60 backdrop-blur-sm rounded-lg">
-          <div role="dialog" aria-modal="true" class="modal-panel text-center p-6 max-w-md">
-            <svg class="mx-auto h-12 w-12 text-primary-700 dark:text-primary-400 mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-            </svg>
-            <h3 class="modal-title mb-2">Pro Feature</h3>
-            <p class="text-gray-600 dark:text-gray-400 mb-6">
-              Unlock news sentiment correlation analytics to see how news affects your trading performance with Pro.
-            </p>
-            <router-link
-              to="/pricing"
-              class="btn-primary py-3"
-            >
-              Upgrade to Pro - {{ monthlyPricePerMonthLabel }}
-            </router-link>
-          </div>
-        </div>
-
-        <div :class="{ 'filter blur-sm pointer-events-none': isFreeTier }">
-          <NewsCorrelationAnalytics />
-        </div>
-      </div>
+              <ProLockedSection
+                title="News Sentiment Correlation"
+                feature="advanced_analytics"
+                description="See how news around your symbols lines up with your results."
+              >
+                <NewsCorrelationAnalytics />
+              </ProLockedSection>
             </template>
 
             <!-- Tag Performance -->
@@ -566,6 +543,7 @@
             <template v-else-if="element.id === 'strategy-performance'">
               <ProLockedSection
                 title="Strategy / Setup Performance"
+                feature="advanced_analytics"
                 description="Compare P&L and win rate across your strategies and setups with Pro."
               >
               <StrategyPerformanceTable
@@ -580,12 +558,14 @@
             <template v-else-if="element.id === 'hour-of-day-performance'">
               <ProLockedSection
                 title="Performance by Hour of Day"
+                feature="advanced_analytics"
                 description="Discover which hours of the trading day work best for you with Pro."
               >
               <HourOfDayTable
                 :stats="filteredHourOfDayStats"
                 :r-value-mode="rValueMode"
                 :calculation-method="calculationMethod"
+                :fetch-assessment="fetchHourAssessment"
               />
               </ProLockedSection>
             </template>
@@ -594,6 +574,7 @@
             <template v-else-if="element.id === 'mae-mfe-analysis'">
               <ProLockedSection
                 title="MAE / MFE Analysis"
+                feature="advanced_analytics"
                 description="Measure maximum adverse and favorable excursion to see how well you manage entries and exits with Pro."
               >
       <MaeMfeAnalysis :filters="filters" />
@@ -721,6 +702,7 @@
 </template>
 
 <script setup>
+import { useSectorPerformance } from '@/composables/useSectorPerformance'
 import { pnlClass, winRateClass } from '@/utils/metricTone'
 import { resolveDatePreset, resolveMonthlyFilterParams } from '@/utils/datePresets'
 import { ref, onMounted, onUnmounted, nextTick, computed, watch, defineAsyncComponent } from 'vue'
@@ -729,7 +711,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useUiPreferencesStore } from '@/stores/uiPreferences'
 import api from '@/services/api'
 import { parseTradeDate } from '@/utils/date'
-import { FunnelIcon, ChevronDownIcon, SparklesIcon } from '@heroicons/vue/24/outline'
+import { SparklesIcon } from '@heroicons/vue/24/outline'
 import PerformanceChart from '@/components/charts/PerformanceChart.vue'
 import MdiIcon from '@/components/MdiIcon.vue'
 const NewsCorrelationAnalytics = defineAsyncComponent(() => import('@/components/analytics/NewsCorrelationAnalytics.vue'))
@@ -739,17 +721,18 @@ import ProUpgradePrompt from '@/components/ProUpgradePrompt.vue'
 import { useProAccess } from '@/composables/useProAccess'
 import OverviewStats from '@/components/analytics/OverviewStats.vue'
 import DetailedStats from '@/components/analytics/DetailedStats.vue'
-const WhatIfSimulatorCard = defineAsyncComponent(() => import('@/components/analytics/WhatIfSimulatorCard.vue'))
+const MonteCarloCard = defineAsyncComponent(() => import('@/components/analytics/MonteCarloCard.vue'))
 const TagPerformanceTable = defineAsyncComponent(() => import('@/components/analytics/TagPerformanceTable.vue'))
 const StrategyPerformanceTable = defineAsyncComponent(() => import('@/components/analytics/StrategyPerformanceTable.vue'))
 const HourOfDayTable = defineAsyncComponent(() => import('@/components/analytics/HourOfDayTable.vue'))
 const TagManagement = defineAsyncComponent(() => import('@/components/trades/TagManagement.vue'))
 const TradeFilters = defineAsyncComponent(() => import('@/components/trades/TradeFilters.vue'))
+import FilterButton from '@/components/common/FilterButton.vue'
+import StickyFilterBar from '@/components/common/StickyFilterBar.vue'
 import OnboardingCard from '@/components/onboarding/OnboardingCard.vue'
 const AIReportRenderer = defineAsyncComponent(() => import('@/components/ai/AIReportRenderer.vue'))
 const AIConversationPanel = defineAsyncComponent(() => import('@/components/ai/AIConversationPanel.vue'))
 import StockLogo from '@/components/common/StockLogo.vue'
-import BaseSelect from '@/components/common/BaseSelect.vue'
 import { useAIStore } from '@/stores/ai'
 import { useGlobalAccountFilter } from '@/composables/useGlobalAccountFilter'
 import { usePricingExperiment } from '@/composables/usePricingExperiment'
@@ -774,10 +757,8 @@ const loading = ref(true)
 const initialLoading = ref(true) // Track initial load separately to preserve scroll on refresh
 const rValueMode = ref(false)
 
-// Filter panel collapse state + badge count (matches the Trades/Dashboard
-// labeled-button pattern).
-const filtersExpanded = ref(false)
-const activeFilterCount = ref(0)
+const filterOverlayOpen = ref(false)
+const titleRowRef = ref(null)
 const performancePeriod = ref('daily')
 const userSettings = ref(null)
 const router = useRouter()
@@ -937,32 +918,16 @@ const recommendations = ref(null)
 const recommendationError = ref(null)
 
 // Sector Performance
-const sectorData = ref([])
-const allSectorData = ref([]) // Store all sectors
-const sectorsToShow = ref(10) // Number of sectors to display
-const loadingSectors = ref(false)
-const loadingSectorRefresh = ref(false)
-const sectorStats = ref({
-  symbolsAnalyzed: 0,
-  totalSymbols: 0,
-  uncategorizedSymbols: 0,
-  failedSymbols: 0,
-  processedSymbols: 0
-})
-
-const categorizationProgress = ref({
-  total: 0,
-  completed: 0,
-  percentage: 0
-})
-
-const showCompletionMessage = ref(false)
+const sectorsToShow = ref(10)
 
 // Chart layout customization
 const chartDefinitions = [
   { id: 'overview', title: 'Overview Stats', defaultSize: 'full', category: 'stats', tab: 'overview' },
   { id: 'detailed-stats', title: 'Detailed Stats', defaultSize: 'full', category: 'stats', tab: 'overview' },
-  { id: 'what-if-simulator', title: 'What-If Mistake Simulator', defaultSize: 'full', category: 'charts', tab: 'overview' },
+  // Kept as a layout slot so saved layouts keep their order; it links to the
+  // What-If Simulator on the Behavioral page.
+  { id: 'what-if-simulator', title: 'What-If Simulator link', defaultSize: 'full', category: 'charts', tab: 'overview' },
+  { id: 'monte-carlo', title: 'Monte Carlo & Risk of Ruin', defaultSize: 'full', category: 'charts', tab: 'overview' },
   { id: 'performance-chart', title: 'Performance Over Time', defaultSize: 'full', category: 'charts', tab: 'time' },
   { id: 'sector-performance', title: 'Sector Performance', defaultSize: 'full', category: 'charts', tab: 'symbol' },
   { id: 'drawdown-chart', title: 'Drawdown Analysis', defaultSize: 'half', category: 'charts', tab: 'time' },
@@ -1045,6 +1010,16 @@ const displayOverview = computed(() => overview.value)
 const visibleCharts = computed(() => {
   return chartLayout.value.filter(chart => chart.visible)
 })
+
+const sectorQuery = computed(() => {
+  if (!isProUser.value || activeAnalyticsTab.value !== 'symbol' ||
+      !visibleCharts.value.some(chart => chart.id === 'sector-performance')) return null
+  return buildFilterParams()
+})
+const {
+  allSectorData, sectorStats, categorizationProgress, loadingSectors, loadingSectorRefresh,
+  showCompletionMessage, paused: sectorRefreshPaused, refreshSectorData
+} = useSectorPerformance(sectorQuery)
 
 // Charts belonging to the active analytics tab. Writable so draggable can
 // reorder within a tab while preserving the order of charts on other tabs.
@@ -2178,6 +2153,7 @@ function initializeAllCharts() {
 // Helper function to build filter params
 // IMPORTANT: Use filters.value directly, just like trades store does with ...filters.value
 const whatIfFilterParams = computed(() => buildFilterParams())
+const whatIfSimulatorRoute = { name: 'behavioral-analytics', query: { tab: 'simulator' } }
 
 function buildFilterParams(additionalParams = {}) {
   // Start with additional params, then spread filters.value directly
@@ -2282,6 +2258,13 @@ async function fetchHourOfDayStats() {
   }
 }
 
+// Statistical Avoid / Focus verdicts per hour. Errors propagate so the card can show them.
+async function fetchHourAssessment() {
+  const params = buildFilterParams()
+  const response = await api.get('/analytics/hours/assessment', { params })
+  return response.data
+}
+
 async function fetchDrawdownData() {
   try {
     const params = buildFilterParams()
@@ -2296,12 +2279,8 @@ async function fetchDrawdownData() {
 // TradeFilters only sends non-empty values, so we need to treat newFilters as the complete active filter set
 async function handleFilter(newFilters) {
   console.log('[AnalyticsView] handleFilter received:', newFilters)
+  filterOverlayOpen.value = false
 
-  // TradeFilters only emits non-empty values, so their count is the badge.
-  activeFilterCount.value = Object.entries(newFilters || {}).filter(([key]) => key !== 'date_preset').map(([, value]) => value).filter(
-    v => v !== '' && v !== null && v !== undefined && v !== false && !(Array.isArray(v) && v.length === 0)
-  ).length
-  
   // CRITICAL: TradeFilters only sends non-empty filters, so we must reset all filters first,
   // then apply only what's in newFilters. This ensures cleared filters are actually cleared.
   // Reset all filters to defaults
@@ -2409,8 +2388,6 @@ async function handleFilter(newFilters) {
     fetchDrawdownData()
   ])
 
-  // Load sector data asynchronously
-  fetchSectorData()
   loading.value = false
   initialLoading.value = false
 
@@ -2478,11 +2455,9 @@ async function applyFilters(newFilters = null) {
   if (activeAnalyticsTab.value === 'overview') {
     await overviewPromise
     initialLoading.value = false
-    fetchSectorData()
     await secondaryPromise
   } else {
     await Promise.all([overviewPromise, secondaryPromise])
-    fetchSectorData()
     initialLoading.value = false
   }
 
@@ -2663,54 +2638,6 @@ async function getRecommendations() {
   }
 }
 
-async function fetchSectorData() {
-  // /analytics/sectors* is Pro-only (403 for free users)
-  if (!isProUser.value) return
-  try {
-    loadingSectors.value = true
-    const params = buildFilterParams()
-    console.log('[SECTORS] Fetching sector performance data with filters:', params)
-    const response = await api.get('/analytics/sectors', { params })
-    console.log('[SECTORS] Sector response:', response.data)
-    sectorData.value = response.data.sectors || []
-    allSectorData.value = response.data.sectors || []
-    
-    // Update sector stats
-    sectorStats.value = {
-      symbolsAnalyzed: response.data.symbolsAnalyzed || 0,
-      totalSymbols: response.data.totalSymbols || 0,
-      uncategorizedSymbols: response.data.uncategorizedSymbols || 0,
-      failedSymbols: response.data.failedSymbols || 0,
-      processedSymbols: response.data.processedSymbols || 0
-    }
-    
-    // Initialize progress tracking (use processedSymbols to account for failed ones)
-    categorizationProgress.value = {
-      total: sectorStats.value.totalSymbols,
-      completed: sectorStats.value.processedSymbols,
-      percentage: sectorStats.value.totalSymbols > 0 
-        ? Math.round((sectorStats.value.processedSymbols / sectorStats.value.totalSymbols) * 100)
-        : 0
-    }
-    
-    console.log('[SUCCESS] Sector data loaded:', sectorData.value.length, 'sectors')
-    console.log('[SECTORS] Sector stats:', sectorStats.value)
-    console.log('[PROGRESS] Categorization progress:', categorizationProgress.value)
-    
-    // If there are uncategorized symbols, set up auto-refresh with progress updates
-    if (sectorStats.value.uncategorizedSymbols > 0) {
-      console.log('⏳ Setting up auto-refresh for uncategorized symbols...')
-      startProgressTracking()
-    }
-  } catch (error) {
-    console.error('[ERROR] Error fetching sector data:', error)
-    sectorData.value = []
-    sectorStats.value = { symbolsAnalyzed: 0, totalSymbols: 0, uncategorizedSymbols: 0 }
-  } finally {
-    loadingSectors.value = false
-  }
-}
-
 function navigateToSectorTrades(sectorName) {
   console.log(`[NAV] Navigating to trades for sector: ${sectorName}`)
   router.push({
@@ -2719,103 +2646,6 @@ function navigateToSectorTrades(sectorName) {
       sector: sectorName
     }
   })
-}
-
-async function refreshSectorData() {
-  if (!isProUser.value) return
-  try {
-    loadingSectorRefresh.value = true
-    const params = new URLSearchParams()
-    if (filters.value.startDate) params.append('startDate', filters.value.startDate)
-    if (filters.value.endDate) params.append('endDate', filters.value.endDate)
-    
-    console.log('[PROCESS] Refreshing sector performance data...')
-    const response = await api.get(`/analytics/sectors/refresh?${params}`)
-    sectorData.value = response.data.sectors || []
-    allSectorData.value = response.data.sectors || []
-    
-    // Update sector stats
-    const oldUncategorized = sectorStats.value.uncategorizedSymbols
-    sectorStats.value = {
-      symbolsAnalyzed: response.data.symbolsAnalyzed || 0,
-      totalSymbols: response.data.totalSymbols || 0,
-      uncategorizedSymbols: response.data.uncategorizedSymbols || 0,
-      failedSymbols: response.data.failedSymbols || 0,
-      processedSymbols: response.data.processedSymbols || 0
-    }
-    
-    // Update progress (use processedSymbols to account for failed ones)
-    categorizationProgress.value = {
-      total: sectorStats.value.totalSymbols,
-      completed: sectorStats.value.processedSymbols,
-      percentage: sectorStats.value.totalSymbols > 0 
-        ? Math.round((sectorStats.value.processedSymbols / sectorStats.value.totalSymbols) * 100)
-        : 0
-    }
-    
-    console.log('[SUCCESS] Sector data refreshed:', sectorData.value.length, 'sectors')
-    console.log('[UPDATE] Updated sector stats:', sectorStats.value)
-    console.log('[UPDATE] Updated categorization progress:', categorizationProgress.value)
-    
-    // Show success message if more symbols were categorized
-    if (oldUncategorized > sectorStats.value.uncategorizedSymbols) {
-      const newlyCategorized = oldUncategorized - sectorStats.value.uncategorizedSymbols
-      console.log(`[SUCCESS] ${newlyCategorized} additional symbols categorized!`)
-    }
-    
-    // Check if all symbols are now categorized
-    if (sectorStats.value.uncategorizedSymbols === 0 && sectorStats.value.totalSymbols > 0) {
-      console.log('[SUCCESS] All symbols categorized!')
-      showCompletionMessage.value = true
-      
-      // Hide completion message after 3 seconds
-      setTimeout(() => {
-        showCompletionMessage.value = false
-      }, 3000)
-      
-      // Clear progress interval
-      if (progressInterval) {
-        clearInterval(progressInterval)
-        progressInterval = null
-      }
-    } else if (sectorStats.value.uncategorizedSymbols > 0) {
-      // Continue tracking if there are still uncategorized symbols
-      startProgressTracking()
-    }
-    
-  } catch (error) {
-    console.error('[ERROR] Error refreshing sector data:', error)
-  } finally {
-    loadingSectorRefresh.value = false
-  }
-}
-
-let progressInterval = null
-
-function startProgressTracking() {
-  // Clear any existing interval
-  if (progressInterval) {
-    clearInterval(progressInterval)
-  }
-  
-  // Set up periodic progress checks
-  progressInterval = setInterval(async () => {
-    if (sectorStats.value.uncategorizedSymbols === 0) {
-      clearInterval(progressInterval)
-      progressInterval = null
-      return
-    }
-    
-    // Check progress every 10 seconds
-    await refreshSectorData()
-  }, 10000)
-  
-  // Also set up the 30-second refresh as backup
-  setTimeout(() => {
-    if (sectorStats.value.uncategorizedSymbols > 0) {
-      refreshSectorData()
-    }
-  }, 30000)
 }
 
 function formatDate(dateString) {
@@ -3099,7 +2929,6 @@ function navigateToTradesByDate(date) {
 watch(isProUser, async (is_pro, was_pro) => {
   if (!is_pro || was_pro) return
   await Promise.all([fetchSymbolStats(), fetchStrategyStats(), fetchHourOfDayStats()])
-  fetchSectorData()
   await nextTick()
   createDayOfWeekChart()
 })
@@ -3180,12 +3009,6 @@ onUnmounted(() => {
   }
   if (drawdownChartInstance) {
     drawdownChartInstance.destroy()
-  }
-  
-  // Clean up progress tracking interval
-  if (progressInterval) {
-    clearInterval(progressInterval)
-    progressInterval = null
   }
 })
 

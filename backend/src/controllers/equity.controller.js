@@ -1,6 +1,12 @@
+const equityStatistics = require('../utils/equityStatistics');
 const pool = require('../config/database');
 const settingsCache = require('../services/settingsCache');
-const { convertForDisplay } = require('../utils/displayCurrency');
+const { convertForDisplay, getDisplayRate } = require('../utils/displayCurrency');
+const { getUserLocalDate } = require('../utils/timezone');
+
+// Snapshots are stored in USD like every other stored amount; the form is
+// filled in the user's display currency.
+const NO_RATE_MESSAGE = 'The exchange rate for your display currency is not available right now. Please try again later.';
 
 const equityController = {
   async getEquitySnapshots(req, res) {
@@ -65,17 +71,20 @@ const equityController = {
         });
       }
 
+      const { rate } = await getDisplayRate(userId);
+      if (!rate) return res.status(503).json({ success: false, message: NO_RATE_MESSAGE });
+
       const result = await pool.query(
         `INSERT INTO equity_snapshots (user_id, equity_amount, snapshot_date, notes)
          VALUES ($1, $2, $3, $4)
          RETURNING id, equity_amount, snapshot_date, notes, created_at, updated_at`,
-        [userId, equityAmount, snapshotDate, notes]
+        [userId, Number(equityAmount) / rate, snapshotDate, notes]
       );
 
-      res.status(201).json({
+      res.status(201).json(await convertForDisplay(req, {
         success: true,
         data: result.rows[0]
-      });
+      }, { clone: false }));
     } catch (error) {
       if (error.code === '23505') { // Unique constraint violation
         return res.status(409).json({
@@ -105,12 +114,15 @@ const equityController = {
         });
       }
 
+      const { rate } = await getDisplayRate(userId);
+      if (!rate) return res.status(503).json({ success: false, message: NO_RATE_MESSAGE });
+
       const result = await pool.query(
         `UPDATE equity_snapshots 
          SET equity_amount = $1, snapshot_date = $2, notes = $3, updated_at = CURRENT_TIMESTAMP
          WHERE id = $4 AND user_id = $5
          RETURNING id, equity_amount, snapshot_date, notes, created_at, updated_at`,
-        [equityAmount, snapshotDate, notes, id, userId]
+        [Number(equityAmount) / rate, snapshotDate, notes, id, userId]
       );
 
       if (result.rows.length === 0) {
@@ -120,10 +132,10 @@ const equityController = {
         });
       }
 
-      res.json({
+      res.json(await convertForDisplay(req, {
         success: true,
         data: result.rows[0]
-      });
+      }, { clone: false }));
     } catch (error) {
       if (error.code === '23505') { // Unique constraint violation
         return res.status(409).json({
@@ -182,15 +194,18 @@ const equityController = {
         });
       }
 
-      // Update the current equity in user_settings
+      const { rate } = await getDisplayRate(userId);
+      if (!rate) return res.status(503).json({ success: false, message: NO_RATE_MESSAGE });
+
+      // The setting keeps the figure as typed; only the snapshot is in USD.
       await pool.query(
         'UPDATE user_settings SET account_equity = $1 WHERE user_id = $2',
         [accountEquity, userId]
       );
       settingsCache.invalidate(userId);
 
-      // Also create a snapshot for today
-      const today = new Date().toISOString().split('T')[0];
+      // Also create a snapshot for the user's current day
+      const today = await getUserLocalDate(userId);
       
       try {
         await pool.query(
@@ -198,7 +213,7 @@ const equityController = {
            VALUES ($1, $2, $3)
            ON CONFLICT (user_id, snapshot_date) 
            DO UPDATE SET equity_amount = $2, updated_at = CURRENT_TIMESTAMP`,
-          [userId, accountEquity, today]
+          [userId, Number(accountEquity) / rate, today]
         );
       } catch (snapshotError) {
         console.warn('Failed to create equity snapshot:', snapshotError);
@@ -237,53 +252,25 @@ const equityController = {
 
       const snapshots = result.rows;
 
-      if (snapshots.length < 2) {
+      const stats = equityStatistics(snapshots);
+      if (!stats) {
         return res.json({
           success: true,
           data: {
             kRatio: null,
-            message: 'Insufficient data to calculate K Ratio. Need at least 2 equity snapshots.'
+            message: 'K-Ratio requires at least 3 valid equity snapshots on distinct dates.'
           }
         });
       }
-
-      // Calculate daily returns
-      const returns = [];
-      for (let i = 1; i < snapshots.length; i++) {
-        const prevEquity = parseFloat(snapshots[i - 1].equity_amount);
-        const currentEquity = parseFloat(snapshots[i].equity_amount);
-        const dailyReturn = (currentEquity - prevEquity) / prevEquity;
-        returns.push(dailyReturn);
-      }
-
-      if (returns.length === 0) {
-        return res.json({
-          success: true,
-          data: {
-            kRatio: null,
-            message: 'No returns to calculate K Ratio'
-          }
-        });
-      }
-
-      // Calculate average return
-      const avgReturn = returns.reduce((sum, ret) => sum + ret, 0) / returns.length;
-
-      // Calculate standard deviation of returns
-      const variance = returns.reduce((sum, ret) => sum + Math.pow(ret - avgReturn, 2), 0) / returns.length;
-      const stdDev = Math.sqrt(variance);
-
-      // Calculate K Ratio
-      const kRatio = stdDev === 0 ? 0 : avgReturn / stdDev;
 
       res.json({
         success: true,
         data: {
-          kRatio: kRatio,
+          kRatio: stats.k_ratio,
           period: period,
           dataPoints: snapshots.length,
-          averageReturn: avgReturn,
-          standardDeviation: stdDev,
+          averageReturn: stats.average_return,
+          standardDeviation: stats.standard_deviation,
           startDate: startDate.toISOString().split('T')[0],
           endDate: endDate.toISOString().split('T')[0]
         }

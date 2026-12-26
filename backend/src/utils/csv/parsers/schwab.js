@@ -1,7 +1,25 @@
-const { isExecutionDuplicate } = require('../dedup');
+const { createDateOnlyFillMatcher } = require('../dedup');
+const { isNewestFirst } = require('../rowOrder');
+const { findExistingPosition, positionLookupKeys } = require('../../positionKeys');
 const { extractAccountFromRecord } = require('../detect');
-const { parseDate, parseDateTime, getExecutionTimeBounds, cleanString, parseInstrumentData } = require('../shared');
+const { normalizePositionQuantity, addQuantity, parseQuantity, parseDate, parseDateTime, getExecutionTimeBounds, cleanString, parseInstrumentData } = require('../shared');
 
+
+// Schwab spells the contract out in Symbol. Options are saved under their
+// underlying, the same way Schwab sync saves them.
+function schwabInstrumentFields(symbol, instrumentData) {
+  return instrumentData.instrumentType === 'option'
+    ? { ...instrumentData, symbol: instrumentData.underlyingSymbol }
+    : { symbol };
+}
+
+// Whether an action opened or closed a position, for exports without times.
+function schwabPositionEffect(action, dayActions) {
+  if (/to open|short/.test(action)) return 'open';
+  if (/to close|cover/.test(action)) return 'close';
+  if (action.includes('sell')) return 'close';
+  return dayActions.some(other => other.includes('sell short')) ? 'close' : 'open';
+}
 
 async function parseSchwabTrades(records, existingPositions = {}, context = {}) {
   console.log(`Processing ${records.length} Schwab trade records`);
@@ -33,7 +51,7 @@ async function parseSchwabTrades(records, existingPositions = {}, context = {}) 
         symbol = record[0];
         openedDate = record[3];
         closedDate = record[2];
-        quantity = Math.abs(parseFloat(record[4]?.replace(/,/g, '') || 0));
+        quantity = Math.abs(parseQuantity(record[4]));
         proceedsPerShare = parseFloat(record[5]?.replace(/[$,]/g, '') || 0);
         costPerShare = parseFloat(record[6]?.replace(/[$,]/g, '') || 0);
         costBasis = parseFloat(record[8]?.replace(/[$,]/g, '') || 0);
@@ -43,7 +61,7 @@ async function parseSchwabTrades(records, existingPositions = {}, context = {}) 
       } else {
         // Handle original named columns format
         symbol = record['Symbol'];
-        quantity = Math.abs(parseFloat(record['Quantity']?.replace(/,/g, '') || 0));
+        quantity = Math.abs(parseQuantity(record['Quantity']));
         costPerShare = parseFloat(record['Cost Per Share']?.replace(/[$,]/g, '') || 0);
         proceedsPerShare = parseFloat(record['Proceeds Per Share']?.replace(/[$,]/g, '') || 0);
         gainLoss = parseFloat(record['Gain/Loss ($)']?.replace(/[$,]/g, '') || 0);
@@ -69,8 +87,9 @@ async function parseSchwabTrades(records, existingPositions = {}, context = {}) 
           ? extractAccountFromRecord(record, context.accountColumnName)
           : (context.schwabAccountNumber || null);
 
+      const cleanSymbol = cleanString(symbol);
       const trade = {
-        symbol: cleanString(symbol),
+        ...schwabInstrumentFields(cleanSymbol, parseInstrumentData(cleanSymbol)),
         tradeDate: parseDate(openedDate),
         entryTime: parseDateTime(openedDate + ' 09:30'),
         exitTime: parseDateTime(closedDate + ' 16:00'),
@@ -113,7 +132,7 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
     try {
       const action = (record['Action'] || '').toLowerCase();
       const symbol = cleanString(record['Symbol'] || '');
-      const quantityStr = (record['Quantity'] || '').toString().replace(/,/g, '');
+      const quantityStr = record.Quantity;
       const priceStr = (record['Price'] || '').toString().replace(/[$,]/g, '');
       const amountStr = (record['Amount'] || '').toString().replace(/[$,]/g, '');
       const feesStr = (record['Fees & Comm'] || '').toString().replace(/[$,]/g, '');
@@ -132,12 +151,12 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
         continue;
       }
 
-      const quantity = Math.abs(parseFloat(quantityStr));
+      const quantity = Math.abs(parseQuantity(quantityStr));
       const price = parseFloat(priceStr);
       const amount = Math.abs(parseFloat(amountStr));
       const fees = parseFloat(feesStr) || 0;
 
-      if (quantity === 0 || price === 0) {
+      if (!(quantity > 0) || !Number.isFinite(price) || price <= 0) {
         console.log(`Skipping transaction with zero values:`, { symbol, quantity, price });
         continue;
       }
@@ -178,6 +197,7 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
         date: parsedDate,
         datetime: parsedDateTime,
         action: transactionType,
+        source_action: action,
         quantity,
         price,
         amount,
@@ -194,7 +214,21 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
     }
   }
 
-  // Assign unique times to transactions on the same date+symbol to preserve CSV order
+  // Schwab lists the newest transaction first. Put rows in trading order before
+  // the made-up seconds below freeze it.
+  const actionsByDay = {};
+  for (const txn of transactions) {
+    (actionsByDay[`${txn.symbol}_${txn.date}`] ||= []).push(txn.source_action);
+  }
+  if (isNewestFirst(transactions.map(txn => ({
+    date: txn.date,
+    key: txn.symbol,
+    effect: schwabPositionEffect(txn.source_action, actionsByDay[`${txn.symbol}_${txn.date}`])
+  })))) {
+    transactions.reverse();
+  }
+
+  // Assign unique times to transactions on the same date+symbol to preserve that order
   // This prevents issues with duplicate detection when multiple round trips occur on the same day
   const transactionsByDateSymbol = {};
   for (const txn of transactions) {
@@ -268,19 +302,21 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
     console.log(`Instrument type: ${instrumentData.instrumentType}, value multiplier: ${valueMultiplier}`);
 
     // Start with existing position if we have one for this symbol
-    const existingPosition = existingPositions[symbol];
-    let currentPosition = existingPosition ?
-      (existingPosition.side === 'long' ? existingPosition.quantity : -existingPosition.quantity) : 0;
+    const instrumentFields = schwabInstrumentFields(symbol, instrumentData);
+    const isStoredFill = createDateOnlyFillMatcher(positionLookupKeys(symbol, instrumentData), context);
+    const existingPosition = findExistingPosition(existingPositions, symbol, instrumentData);
+    let currentPosition = normalizePositionQuantity(existingPosition ?
+      (existingPosition.side === 'long' ? Number(existingPosition.quantity) : -existingPosition.quantity) : 0);
     let currentTrade = existingPosition ? {
-      symbol: symbol,
+      ...instrumentFields,
       entryTime: existingPosition.entryTime,
       tradeDate: existingPosition.tradeDate,
       side: existingPosition.side,
       executions: Array.isArray(existingPosition.executions)
         ? existingPosition.executions
         : (existingPosition.executions ? JSON.parse(existingPosition.executions) : []),
-      totalQuantity: existingPosition.quantity,
-      totalFees: existingPosition.commission || 0,
+      totalQuantity: normalizePositionQuantity(existingPosition.quantity),
+      totalFees: Number(existingPosition.commission || 0),
       entryValue: existingPosition.quantity * existingPosition.entryPrice * valueMultiplier,
       exitValue: 0,
       broker: existingPosition.broker || 'schwab',
@@ -304,7 +340,7 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
       // Start new trade if going from flat to position
       if (currentPosition === 0) {
         currentTrade = {
-          symbol: symbol,
+          ...instrumentFields,
           entryTime: transaction.datetime,
           tradeDate: transaction.date,
           side: transaction.action === 'buy' ? 'long' : 'short',
@@ -332,7 +368,7 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
         };
 
         // First, check if this execution exists in ANY existing trade (complete or open)
-        const existsGlobally = isExecutionDuplicate(newExecution, symbol, context);
+        const existsGlobally = isStoredFill(newExecution);
 
         // Then check if it exists in the current trade being built
         // For fresh imports, we trust each CSV row is a unique execution
@@ -359,33 +395,28 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
           }
         } else {
           console.log(`  → Skipping duplicate execution: ${newExecution.action} ${newExecution.quantity} @ $${newExecution.price} at ${newExecution.datetime}`);
+          continue;
         }
       }
 
       // Process the transaction
       if (transaction.action === 'buy') {
-        currentPosition += qty;
+        currentPosition = addQuantity(currentPosition, qty);
 
         // Add to entry or exit value based on trade direction
         if (currentTrade && currentTrade.side === 'long') {
           const beforeEntry = currentTrade.entryValue;
           const beforeQty = currentTrade.totalQuantity;
-          currentTrade.entryValue += qty * transaction.price;
-          currentTrade.totalQuantity += qty;
+          currentTrade.entryValue += qty * transaction.price * valueMultiplier;
+          currentTrade.totalQuantity = addQuantity(currentTrade.totalQuantity, qty);
           console.log(`  → [LONG BUY] Added to entry: ${beforeEntry} + ${qty * transaction.price} = ${currentTrade.entryValue}, Qty: ${beforeQty} + ${qty} = ${currentTrade.totalQuantity}`);
         } else if (currentTrade && currentTrade.side === 'short') {
-          currentTrade.exitValue += qty * transaction.price;
+          currentTrade.exitValue += qty * transaction.price * valueMultiplier;
           console.log(`  → [SHORT BUY] Added to exit: ${currentTrade.exitValue}`);
 
           // Check if this is a partial close (position will still be negative after this buy)
           if (currentPosition < 0 && currentTrade.totalQuantity > 0) {
-            // Calculate P&L for this partial close using weighted average entry price
             const avgEntryPrice = currentTrade.entryValue / (currentTrade.totalQuantity * valueMultiplier);
-            const partialPnl = (avgEntryPrice - transaction.price) * qty * valueMultiplier;
-            // Prorate commission for partial close
-            const partialCommission = (currentTrade.totalFees / currentTrade.totalQuantity) * qty;
-            const netPartialPnl = partialPnl - partialCommission;
-
             // Update the last execution with exit info and P&L
             const lastExec = currentTrade.executions[currentTrade.executions.length - 1];
             if (lastExec && lastExec.action === 'buy') {
@@ -393,8 +424,6 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
               lastExec.exitTime = transaction.datetime;
               lastExec.exitPrice = transaction.price;
               lastExec.entryPrice = avgEntryPrice;
-              lastExec.pnl = netPartialPnl;
-              console.log(`  → [PARTIAL COVER] Covered ${qty} @ $${transaction.price.toFixed(2)}, Entry avg: $${avgEntryPrice.toFixed(2)}, P&L: $${netPartialPnl.toFixed(2)}, Remaining: ${Math.abs(currentPosition)} shares short`);
             }
           }
         }
@@ -408,27 +437,21 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
         });
 
       } else if (transaction.action === 'short' || transaction.action === 'sell') {
-        currentPosition -= qty;
+        currentPosition = addQuantity(currentPosition, -qty);
 
         // Add to entry or exit value based on trade direction
         if (currentTrade && currentTrade.side === 'short') {
-          currentTrade.entryValue += qty * transaction.price;
-          currentTrade.totalQuantity += qty;
+          currentTrade.entryValue += qty * transaction.price * valueMultiplier;
+          currentTrade.totalQuantity = addQuantity(currentTrade.totalQuantity, qty);
           console.log(`  → [SHORT SELL] Added to entry: ${currentTrade.entryValue}, Qty: ${currentTrade.totalQuantity}`);
         } else if (currentTrade && currentTrade.side === 'long') {
           const beforeExit = currentTrade.exitValue;
-          currentTrade.exitValue += qty * transaction.price;
+          currentTrade.exitValue += qty * transaction.price * valueMultiplier;
           console.log(`  → [LONG SELL] Added to exit: ${beforeExit} + ${qty * transaction.price} = ${currentTrade.exitValue}`);
 
           // Check if this is a partial close (position will still be positive after this sell)
           if (currentPosition > 0 && currentTrade.totalQuantity > 0) {
-            // Calculate P&L for this partial close using weighted average entry price
             const avgEntryPrice = currentTrade.entryValue / (currentTrade.totalQuantity * valueMultiplier);
-            const partialPnl = (transaction.price - avgEntryPrice) * qty * valueMultiplier;
-            // Prorate commission for partial close
-            const partialCommission = (currentTrade.totalFees / currentTrade.totalQuantity) * qty;
-            const netPartialPnl = partialPnl - partialCommission;
-
             // Update the last execution with exit info and P&L
             const lastExec = currentTrade.executions[currentTrade.executions.length - 1];
             if (lastExec && lastExec.action === 'sell') {
@@ -436,8 +459,6 @@ async function parseSchwabTransactions(records, existingPositions = {}, context 
               lastExec.exitTime = transaction.datetime;
               lastExec.exitPrice = transaction.price;
               lastExec.entryPrice = avgEntryPrice;
-              lastExec.pnl = netPartialPnl;
-              console.log(`  → [PARTIAL CLOSE] Sold ${qty} @ $${transaction.price.toFixed(2)}, Entry avg: $${avgEntryPrice.toFixed(2)}, P&L: $${netPartialPnl.toFixed(2)}, Remaining: ${currentPosition} shares`);
             }
           }
         }

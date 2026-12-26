@@ -1,6 +1,7 @@
-const { isExecutionDuplicate, isReversalSplitDuplicate, openQuantityFromStoredExecutions } = require('../dedup');
+const { isExecutionDuplicateMultiKey, isReversalSplitDuplicate, openQuantityFromStoredExecutions } = require('../dedup');
+const { findExistingPosition, positionLookupKeys } = require('../../positionKeys');
 const { extractAccountFromRecord } = require('../detect');
-const { cleanString, parseDateTime, parseNumeric, parseInteger } = require('../shared');
+const { normalizePositionQuantity, addQuantity, parseQuantity, cleanString, parseDateTime, parseNumeric, parseInteger, parseInstrumentData } = require('../shared');
 
 
 /**
@@ -30,12 +31,12 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
   });
 
   // Helper to parse OCC option symbol: "IBM   260220C00265000"
-  // Format: 6-char padded underlying + YYMMDD + C/P + 8-digit strike*1000
+  // Format: underlying (space padded to 6 chars, or unpadded) + YYMMDD + C/P
+  // + 8-digit strike*1000
   function parseOCCSymbol(symbol) {
     if (!symbol) return null;
-    const trimmed = symbol.trim();
-    // OCC format: at least 15 chars with embedded C or P
-    const match = trimmed.match(/^(.{6})(\d{6})([CP])(\d{8})$/);
+    const trimmed = symbol.trim().toUpperCase();
+    const match = trimmed.match(/^(.{1,6}?)\s*(\d{6})([CP])(\d{8})$/);
     if (!match) return null;
     const [, underlying, dateStr, callPut, strikeStr] = match;
     const underlyingClean = underlying.trim();
@@ -62,7 +63,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
       const subType = cleanString(record['Sub Type'] || record['sub type'] || '');
       const rawSymbol = cleanString(record.Symbol || record.symbol || record.Symbol_Type || record.symbol_type || '');
       const instrumentType = cleanString(record['Instrument Type'] || record['instrument type'] || '');
-      const quantity = Math.abs(parseInteger(record.Quantity || record.quantity || record.Quantity_Type || record.quantity_type || 0));
+      const quantity = Math.abs(parseQuantity(record.Quantity || record.quantity || record.Quantity_Type || record.quantity_type || 0));
       const commission = Math.abs(parseNumeric(record.Commissions || record.commissions || 0));
       const fees = Math.abs(parseNumeric(record.Fees || record.fees || 0));
       const multiplier = parseInteger(record.Multiplier || record.multiplier || 1);
@@ -71,6 +72,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
       // Divide by multiplier to get the per-share/per-contract price
       const rawAvgPrice = Math.abs(parseNumeric(record['Average Price'] || record['average price'] || 0));
       const avgPrice = multiplier > 1 ? rawAvgPrice / multiplier : rawAvgPrice;
+      let price = avgPrice;
       const rootSymbol = cleanString(record['Root Symbol'] || record['root symbol'] || '');
       const underlyingSymbol = cleanString(record['Underlying Symbol'] || record['underlying symbol'] || '');
       const expirationDateRaw = cleanString(record['Expiration Date'] || record['expiration date'] || '');
@@ -124,12 +126,20 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
       const isOption = instrumentType.toLowerCase().includes('option');
       const isFuture = instrumentType.toLowerCase().includes('future');
 
+      if ((isOption || isFuture) && !Number.isInteger(quantity)) {
+        console.warn('[TASTYTRADE] Skipping fractional contract quantity', rawSymbol, quantity);
+        continue;
+      }
+
       if (isOption) {
         // Parse option details from columns or OCC symbol
         let optUnderlying = underlyingSymbol || rootSymbol;
         let optExpiration = '';
         let optStrike = strikePrice;
-        let optType = callOrPut.toLowerCase() === 'call' || callOrPut.toLowerCase() === 'c' ? 'call' : 'put';
+        const callOrPutLower = callOrPut.toLowerCase();
+        let optType = callOrPutLower === 'call' || callOrPutLower === 'c'
+          ? 'call'
+          : (callOrPutLower === 'put' || callOrPutLower === 'p' ? 'put' : '');
 
         // Parse expiration date - format: M/D/YY or M/D/YYYY
         if (expirationDateRaw) {
@@ -144,7 +154,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
         }
 
         // Fallback: parse from OCC symbol if columns are missing
-        if (!optUnderlying || !optExpiration) {
+        if (!optUnderlying || !optExpiration || !optStrike || !optType) {
           const occData = parseOCCSymbol(rawSymbol);
           if (occData) {
             optUnderlying = optUnderlying || occData.underlyingClean;
@@ -153,6 +163,8 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
             optType = optType || occData.optionType;
           }
         }
+        // Neither the column nor the symbol names the side: keep the old default.
+        optType = optType || 'put';
 
         symbol = optUnderlying || rawSymbol.trim().substring(0, 6).trim();
         instrumentData = {
@@ -164,12 +176,33 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
           contractSize: multiplier || 100
         };
       } else if (isFuture) {
-        symbol = rootSymbol || rawSymbol;
+        // Use a symbol that names the contract month so different expiries
+        // never share a position: broker sync passes the contract ("ESH5") as
+        // Root Symbol, while CSV exports put the bare root ("/MNQ") there and
+        // the contract ("/MNQZ6") in Symbol. Then fill the fields the trades
+        // table requires for futures (underlying, contract month and year) and
+        // the dollar point value; without them every futures row was rejected.
+        const rootIsContract = rootSymbol && parseInstrumentData(rootSymbol).instrumentType === 'future';
+        symbol = rootIsContract ? rootSymbol : (rawSymbol || rootSymbol);
+        const contract = parseInstrumentData(symbol);
+        const contractData = contract.instrumentType === 'future' ? contract : {};
+        const pointValue = contractData.pointValue || (multiplier > 1 ? multiplier : null);
         instrumentData = {
           instrumentType: 'future',
-          underlyingSymbol: rootSymbol || rawSymbol,
-          contractSize: multiplier || 1
+          underlyingSymbol: rootSymbol || contractData.underlyingAsset || rawSymbol,
+          underlyingAsset: contractData.underlyingAsset || null,
+          contractMonth: contractData.contractMonth || null,
+          contractYear: contractData.contractYear || null,
+          pointValue,
+          contractSize: pointValue || multiplier || 1
         };
+        // The description carries the fill price ("Bought 1 /MNQZ6 @ 25000.25");
+        // prefer it over Average Price, whose scaling differs between exports.
+        const descriptionPrice = cleanString(record.Description || record.description || '')
+          .match(/@\s*([\d,]+(?:\.\d+)?)/);
+        if (descriptionPrice) {
+          price = parseNumeric(descriptionPrice[1]);
+        }
       } else {
         // Stock / Equity
         symbol = rawSymbol;
@@ -193,7 +226,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
         datetime: execDateTime,
         action: tradeAction,
         quantity,
-        price: avgPrice,
+        price,
         commission,
         fees,
         currency,
@@ -205,7 +238,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
         subType
       });
 
-      console.log(`Parsed Tastytrade transaction: ${tradeAction.toUpperCase()} ${quantity} ${symbol} @ $${avgPrice.toFixed(2)} (${instrumentType})`);
+      console.log(`Parsed Tastytrade transaction: ${tradeAction.toUpperCase()} ${quantity} ${symbol} @ $${price.toFixed(2)} (${instrumentType})`);
     } catch (error) {
       console.error('Error parsing Tastytrade transaction:', error, record);
     }
@@ -249,10 +282,11 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
     let currentTrade = null;
 
     // Check for existing position
-    const existingPosition = existingPositions[firstTx.symbol] || existingPositions[symbolKey];
+    const lookupKeys = [...new Set([symbolKey, ...positionLookupKeys(firstTx.symbol, instrumentData)])];
+    const existingPosition = findExistingPosition(existingPositions, firstTx.symbol, instrumentData);
     if (existingPosition) {
       // trades.quantity is the total entered; start from what is still open.
-      const openQuantity = openQuantityFromStoredExecutions(existingPosition.executions, existingPosition.side) ?? existingPosition.quantity;
+      const openQuantity = openQuantityFromStoredExecutions(existingPosition.executions, existingPosition.side) ?? normalizePositionQuantity(existingPosition.quantity);
       currentPosition = existingPosition.side === 'long' ? openQuantity : -openQuantity;
       console.log(`  → Starting with existing ${existingPosition.side} position: ${openQuantity} @ $${existingPosition.entryPrice}`);
 
@@ -264,8 +298,8 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
         entryPrice: existingPosition.entryPrice,
         quantity: openQuantity,
         side: existingPosition.side,
-        commission: existingPosition.commission || 0,
-        fees: existingPosition.fees || 0,
+        commission: Number(existingPosition.commission || 0),
+        fees: Number(existingPosition.fees || 0),
         broker: existingPosition.broker || 'Tastytrade',
         currency: firstTx.currency,
         accountIdentifier: firstTx.accountIdentifier,
@@ -285,8 +319,8 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
       };
       // A reversal fill is stored as a closing leg plus an opening leg, so it
       // also counts as a duplicate when those stored legs add up to it.
-      const isDuplicate = isExecutionDuplicate(executionToCheck, symbolKey, context)
-        || isReversalSplitDuplicate(executionToCheck, [symbolKey], context);
+      const isDuplicate = isExecutionDuplicateMultiKey(executionToCheck, lookupKeys, context)
+        || isReversalSplitDuplicate(executionToCheck, lookupKeys, context);
       console.log(`  [DUPLICATE CHECK] ${transaction.action.toUpperCase()} ${transaction.quantity} @ $${transaction.price.toFixed(2)} at ${transaction.datetime} → ${isDuplicate ? 'DUPLICATE' : 'NEW'}`);
       if (isDuplicate) {
         console.log(`  [SKIP] Duplicate execution: ${transaction.action.toUpperCase()} ${transaction.quantity} @ $${transaction.price.toFixed(2)}`);
@@ -295,7 +329,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
 
       const signedQty = transaction.action === 'buy' ? transaction.quantity : -transaction.quantity;
       const prevPosition = currentPosition;
-      currentPosition += signedQty;
+      currentPosition = addQuantity(currentPosition, signedQty);
 
       console.log(`  ${transaction.action.toUpperCase()} ${transaction.quantity} @ $${transaction.price.toFixed(2)} → Position: ${prevPosition} → ${currentPosition}`);
 
@@ -331,7 +365,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
           // Adding to existing position - calculate weighted average entry
           const prevValue = currentTrade.entryPrice * currentTrade.quantity;
           const newValue = transaction.price * Math.abs(signedQty);
-          const totalQty = currentTrade.quantity + Math.abs(signedQty);
+          const totalQty = addQuantity(currentTrade.quantity, Math.abs(signedQty));
           currentTrade.entryPrice = (prevValue + newValue) / totalQty;
           currentTrade.quantity = totalQty;
           currentTrade.commission += transaction.commission;
@@ -351,7 +385,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
       else if ((prevPosition > 0 && signedQty < 0) || (prevPosition < 0 && signedQty > 0)) {
         if (currentTrade) {
           const closeQty = Math.min(Math.abs(signedQty), Math.abs(prevPosition));
-          const remainingQty = Math.abs(prevPosition) - closeQty;
+          const remainingQty = addQuantity(Math.abs(prevPosition), -closeQty);
           const isPartialClose = remainingQty > 0;
 
           // Calculate P&L for the closed portion
@@ -412,7 +446,7 @@ async function parseTastytradeTransactions(records, existingPositions = {}, cont
 
             // Handle reversal
             if (Math.abs(signedQty) > Math.abs(prevPosition)) {
-              const reversalQty = Math.abs(signedQty) - Math.abs(prevPosition);
+              const reversalQty = addQuantity(Math.abs(signedQty), -Math.abs(prevPosition));
               const newSide = signedQty > 0 ? 'long' : 'short';
               currentTrade = {
                 symbol: transaction.symbol,

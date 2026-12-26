@@ -50,6 +50,32 @@ describe('DCFValuationService calculation rules', () => {
     expect(result.fair_value_medium).toBeLessThan(result.fair_value_high);
   });
 
+  test('current price return uses only the cash flows of the methods behind the fair value', () => {
+    // P/FCF is left blank, so the fair value rests on earnings alone and the
+    // return must not average in free cash flow.
+    const pfcfBlank = { ...baseParams, pfcf_low: null, pfcf_medium: null, pfcf_high: null };
+    const modest = DCFValuationService.calculateDCF({ ...pfcfBlank, current_fcf: 120 });
+    const rich = DCFValuationService.calculateDCF({ ...pfcfBlank, current_fcf: 600 });
+
+    expect(rich.fair_value_medium).toBeCloseTo(modest.fair_value_medium, 10);
+    expect(rich.current_price_return_medium).toBeCloseTo(modest.current_price_return_medium, 10);
+    // Discounting at the implied return gives back the current price.
+    const atReturn = DCFValuationService.calculateDCF({
+      ...pfcfBlank, current_price: modest.fair_value_medium
+    });
+    expect(atReturn.current_price_return_medium).toBeCloseTo(0.12, 6);
+  });
+
+  test('a method that is missing in one scenario is left out of every return', () => {
+    const params = { ...baseParams, pfcf_low: null };
+    const modest = DCFValuationService.calculateDCF({ ...params, current_fcf: 120 });
+    const rich = DCFValuationService.calculateDCF({ ...params, current_fcf: 600 });
+
+    for (const key of ['low', 'medium', 'high']) {
+      expect(rich[`current_price_return_${key}`]).toBeCloseTo(modest[`current_price_return_${key}`], 10);
+    }
+  });
+
   test('current price return is an output based on projected future price', () => {
     const result = DCFValuationService.calculateDCF({
       ...baseParams,
@@ -539,4 +565,34 @@ describe('DCFValuationService calculation rules', () => {
 
     expect(kept.map(p => p.fiscalYear)).toEqual([2015]);
   });
+});
+
+describe('discounted cash-flow consistency', () => {
+  test.each([[-0.999999, 1], [-0.7, 1], [0.1, 5], [1.5, 2], [0, 10]])('recover annual rate %s from an explicit cash-flow schedule', (rate, years) => {
+    let current = 120 / (1 + rate) ** years;
+    for (let i = 1; i <= years; i++) current += 5 * (1.1 ** i) / (1 + rate) ** i;
+    expect(DCFValuationService.calculateCurrentPriceReturn(current, 120, years,
+      { cashFlowBasis: 5, growthRate: 0.1 })).toBeCloseTo(rate, 8);
+  });
+
+  test('price-only rate and combined earnings and cash flow multiples', () => {
+    expect(DCFValuationService.calculateCurrentPriceReturn(100, 121, 2)).toBeCloseTo(0.1);
+    const fair = DCFValuationService.calculateFairValueMultiMethod({ netIncome: 20, fcf: 30, shares: 10,
+      revenueGrowth: 0.1, discountRate: 0.1, years: 5, peMultiple: 10, pfcfMultiple: 20 });
+    expect(fair).toBeCloseTo(40);
+  });
+
+  test('constant cash flow is a perpetuity and invalid denominators have no valuation', () => {
+    const value = DCFValuationService.calculateFairValue;
+    expect(value(100, 0, null, 0.1, 5, 0, 10)).toBeCloseTo(100);
+    expect(value(100, 0, null, 0.1, 5, 0.1, 10)).toBeNull();
+    expect(value(100, 0, null, 0.1, 5, 0, 0)).toBeNull();
+    expect(value(-100, 0, null, 0.1, 5, 0, 10)).toBeNull();
+  });
+});
+
+test('a near-total loss converges within floating-point precision of the one-year payoff', () => {
+  // Terminal sale plus a single cash payment is $101, with no growth.
+  const rate = DCFValuationService.calculateCurrentPriceReturn(100000000, 100, 1, { cashFlowBasis: 1 });
+  expect(rate).toBeCloseTo(101 / 100000000 - 1, 14);
 });

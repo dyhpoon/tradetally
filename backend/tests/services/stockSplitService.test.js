@@ -1,31 +1,27 @@
+jest.mock('../../src/config/database', () => ({ query: jest.fn().mockResolvedValue({ rows: [] }) }));
 jest.mock('../../src/models/StockSplit', () => ({
+  create: jest.fn(),
   getSymbolsToCheck: jest.fn(),
   updateCheckLog: jest.fn(),
-  findUnprocessed: jest.fn()
+  markAllProcessed: jest.fn()
 }));
 
-jest.mock('../../src/models/Trade', () => ({}));
+jest.mock('../../src/services/splitPositions', () => ({ applyAll: jest.fn() }));
 jest.mock('../../src/utils/finnhub', () => ({
   getStockSplits: jest.fn()
 }));
 jest.mock('../../src/services/marketDataActivityService', () => ({
   getActiveUserIdArray: jest.fn().mockResolvedValue(['user-1'])
 }));
-jest.mock('../../src/config/database', () => ({
-  pool: {
-    connect: jest.fn()
-  }
-}));
-
 const StockSplit = require('../../src/models/StockSplit');
 const finnhub = require('../../src/utils/finnhub');
 const stockSplitService = require('../../src/services/stockSplitService');
+const splitPositions = require('../../src/services/splitPositions');
 
 describe('stockSplitService Finnhub scheduling', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     StockSplit.getSymbolsToCheck.mockResolvedValue(['AAPL']);
-    StockSplit.findUnprocessed.mockResolvedValue([]);
   });
 
   test('checks active users\' positions weekly and waits in the provider queue', async () => {
@@ -69,4 +65,23 @@ describe('stockSplitService Finnhub scheduling', () => {
 
     expect(StockSplit.updateCheckLog).not.toHaveBeenCalled();
   });
+});
+
+test('recorded splits are applied even when no symbol is due for a check', async () => {
+  StockSplit.getSymbolsToCheck.mockResolvedValue([]);
+  splitPositions.applyAll.mockClear();
+  await stockSplitService.checkForStockSplits();
+  expect(splitPositions.applyAll).toHaveBeenCalledTimes(1);
+  expect(StockSplit.markAllProcessed).toHaveBeenCalled();
+});
+
+test.each([[1, 4, 4], ['10', '1', 0.1]])('split %s to %s stores a per-share ratio', async (fromFactor, toFactor, ratio) => {
+  await stockSplitService.processSplit('AAPL', { fromFactor, toFactor });
+  expect(StockSplit.create).toHaveBeenCalledWith(expect.objectContaining({ ratio }));
+});
+
+test.each([[0, 1], [2, 0], [-1, -1], [1, Infinity]])('invalid factors %s to %s never reach storage', async (fromFactor, toFactor) => {
+  StockSplit.create.mockClear();
+  await expect(stockSplitService.processSplit('AAPL', { fromFactor, toFactor })).rejects.toThrow('Invalid stock split factors');
+  expect(StockSplit.create).not.toHaveBeenCalled();
 });

@@ -1,3 +1,6 @@
+const { parseInstrumentData } = require('../../utils/csv/shared');
+const { normalizePositionQuantity, addQuantity, quantitiesMatch } = require('../../utils/tradeQuantity');
+const { realTradeSql } = require('../../utils/sampleDataSql');
 const axios = require('axios');
 const Trade = require('../../models/Trade');
 const BrokerConnection = require('../../models/BrokerConnection');
@@ -42,7 +45,19 @@ function toDateOnly(value) {
   return date.toISOString().split('T')[0];
 }
 
+/** Option and futures columns a contract symbol spells out. */
+function contractFields(instrumentType, symbol) {
+  if (instrumentType !== 'option' && instrumentType !== 'future') return {};
+  const parsed = parseInstrumentData(symbol, { is_future: instrumentType === 'future' });
+  return parsed.instrumentType === instrumentType ? parsed : {};
+}
+
 class OAuthBrokerBase {
+  /** Instrument type for an order whose asset class is missing. */
+  static instrumentTypeFromSymbol(symbol) {
+    return parseInstrumentData(symbol).instrumentType;
+  }
+
   constructor(config) {
     this.config = config;
   }
@@ -103,12 +118,18 @@ class OAuthBrokerBase {
   }
 
   normalizeTokenResponse(data, fallbackRefreshToken = null) {
-    const expiresIn = Number(data.expires_in || data.expiresIn || 3600);
+    const statedExpiresIn = Number(data.expires_in || data.expiresIn || 0);
+    const refreshToken = data.refresh_token || data.refreshToken || fallbackRefreshToken;
     const refreshExpiresIn = Number(data.refresh_token_expires_in || data.refreshExpiresIn || 0);
+    // A response with neither an expiry nor a refresh token (Alpaca) is a
+    // token that lasts until the user revokes it. Guessing an hour for it
+    // would mark the connection expired with no way to renew it. With a
+    // refresh token, an unstated expiry is assumed to be an hour.
+    const expiresIn = statedExpiresIn || (refreshToken ? 3600 : 0);
     return {
       accessToken: data.access_token || data.accessToken,
-      refreshToken: data.refresh_token || data.refreshToken || fallbackRefreshToken,
-      expiresAt: new Date(Date.now() + expiresIn * 1000),
+      refreshToken,
+      expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000) : null,
       refreshTokenExpiresAt: refreshExpiresIn ? new Date(Date.now() + refreshExpiresIn * 1000) : null,
       scopes: typeof data.scope === 'string' ? data.scope.split(/\s+/).filter(Boolean) : (data.scope || [])
     };
@@ -116,6 +137,11 @@ class OAuthBrokerBase {
 
   async ensureValidToken(connection) {
     const expiresAt = connection.oauthTokenExpiresAt ? new Date(connection.oauthTokenExpiresAt) : null;
+    // No expiry and nothing to renew it with: the token is valid until the
+    // broker rejects it, which syncTrades turns into a reconnect prompt.
+    if (!expiresAt && !connection.oauthRefreshToken && connection.oauthAccessToken) {
+      return { accessToken: connection.oauthAccessToken, needsReauth: false };
+    }
     if (!expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() - Date.now() < TOKEN_REFRESH_BUFFER) {
       if (!connection.oauthRefreshToken) {
         await BrokerConnection.updateStatus(connection.id, 'expired', `${this.config.displayName} authentication expired. Please reconnect.`);
@@ -171,8 +197,20 @@ class OAuthBrokerBase {
     if (needsReauth) {
       throw new Error(`${this.config.displayName} authentication expired. Please reconnect.`);
     }
-    return this.syncFillHistory(connection, options,
-      window => this.fetchExecutions(accessToken, connection, window));
+    try {
+      return await this.syncFillHistory(connection, options,
+        window => this.fetchExecutions(accessToken, connection, window));
+    } catch (error) {
+      // A token that cannot be renewed and that the broker no longer accepts
+      // (revoked, or expired without saying when). Without this the user
+      // sees a bare HTTP 401. Renewable tokens keep their own handling.
+      if (error?.response?.status === 401 && !connection.oauthRefreshToken) {
+        const message = `${this.config.displayName} authentication expired. Please reconnect.`;
+        await BrokerConnection.updateStatus(connection.id, 'expired', message);
+        throw new Error(message);
+      }
+      throw error;
+    }
   }
 
   async fetchExecutions() {
@@ -342,7 +380,7 @@ class OAuthBrokerBase {
     return {
       symbol: cycle.symbol,
       side: cycle.side,
-      quantity: sigfig(entries.reduce((sum, fill) => sum + fill.quantity, 0)),
+      quantity: entries.reduce((sum, fill) => addQuantity(sum, fill.quantity), 0),
       entryPrice: weightedAverage(entries),
       exitPrice: cycle.closedAt ? weightedAverage(exits) : null,
       entryTime: cycle.openedAt,
@@ -351,6 +389,7 @@ class OAuthBrokerBase {
       commission: cycle.fills.reduce((sum, fill) => sum + (fill.commission || 0), 0),
       fees: cycle.fills.reduce((sum, fill) => sum + (fill.fees || 0), 0),
       broker: this.config.brokerType,
+      ...contractFields(first.instrumentType, cycle.symbol),
       instrumentType: first.instrumentType || 'stock',
       accountIdentifier: first.accountIdentifier || null,
       // As the per-lot pairing did: the opening fill's currency and rate
@@ -463,6 +502,14 @@ class OAuthBrokerBase {
     return { fills: merged, legacy };
   }
 
+  /**
+   * Instrument type of a stored row. Services that once saved every fill as a
+   * stock override this, so an old open option still meets its closing fill.
+   */
+  storedInstrumentType(row) {
+    return row.instrument_type;
+  }
+
   storedExecutionToFill(execution, row, isLegacy) {
     if (!execution || typeof execution !== 'object') return null;
     const action = String(execution.action || '').toLowerCase();
@@ -482,7 +529,7 @@ class OAuthBrokerBase {
       time,
       commission: execution.commission,
       fees: execution.fees,
-      instrumentType: row.instrument_type,
+      instrumentType: this.storedInstrumentType(row),
       accountIdentifier: row.account_identifier,
       orderId: orderId != null ? String(orderId) : null,
       currency: execution.currency ?? null,
@@ -521,6 +568,7 @@ class OAuthBrokerBase {
       const rowDate = toDateOnly(row.trade_date);
       if (rowDate !== trade.tradeDate && rowDate !== exitDate) continue;
       const near = (a, b) => Math.abs(Number(a || 0) - Number(b || 0)) < 0.0001;
+      // Rows predating execution IDs may have been saved at lower precision.
       if (near(row.quantity, trade.quantity) && near(row.entry_price, trade.entryPrice) && near(row.exit_price, trade.exitPrice)) {
         return { duplicate: true };
       }
@@ -574,7 +622,7 @@ class OAuthBrokerBase {
       const key = `${String(fill.symbol).toUpperCase()}|${fill.accountIdentifier || ''}`;
       if (!openLots.has(key)) openLots.set(key, []);
       const lots = openLots.get(key);
-      let remaining = Number(fill.quantity);
+      let remaining = normalizePositionQuantity(fill.quantity);
 
       while (remaining > 0 && lots.length > 0 && lots[0].action !== fill.action) {
         const lot = lots[0];
@@ -612,9 +660,9 @@ class OAuthBrokerBase {
           ]
         });
 
-        remaining -= quantity;
-        lot.remainingQuantity -= quantity;
-        if (lot.remainingQuantity <= 0.000001) lots.shift();
+        remaining = addQuantity(remaining, -quantity);
+        lot.remainingQuantity = addQuantity(lot.remainingQuantity, -quantity);
+        if (lot.remainingQuantity <= 0) lots.shift();
       }
 
       if (remaining > 0) {
@@ -766,7 +814,7 @@ class OAuthBrokerBase {
       `SELECT symbol, side, quantity, entry_price, exit_price, entry_time, exit_time,
               executions, trade_date, pnl, instrument_type, account_identifier
          FROM trades
-        WHERE user_id = $1 ${rangeClause}`,
+        WHERE ${realTradeSql()} AND user_id = $1 ${rangeClause}`,
       params
     );
     return result.rows;
@@ -778,7 +826,7 @@ class OAuthBrokerBase {
       if (existing.side !== newTrade.side) return false;
       if (toDateOnly(existing.trade_date) !== toDateOnly(newTrade.tradeDate)) return false;
 
-      const qtyMatch = Math.abs(Number(existing.quantity) - Number(newTrade.quantity)) < 0.0001;
+      const qtyMatch = quantitiesMatch(existing.quantity, newTrade.quantity);
       const entryMatch = Math.abs(Number(existing.entry_price || 0) - Number(newTrade.entryPrice || 0)) < 0.0001;
       const exitMatch = Math.abs(Number(existing.exit_price || 0) - Number(newTrade.exitPrice || 0)) < 0.0001;
       if (qtyMatch && entryMatch && exitMatch) return true;

@@ -1,8 +1,8 @@
 <template>
   <div class="space-y-4">
     <!-- Basic filters always visible -->
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      <div>
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2" :class="{ 'lg:grid-cols-4': !periodOnly }">
+      <div v-if="!periodOnly">
         <label for="symbol" class="label">Symbol</label>
         <SymbolAutocomplete
           id="symbol"
@@ -20,7 +20,11 @@
         </label>
       </div>
 
-      <div v-if="!hideTimePeriod">
+      <label v-if="periodOnly" class="sm:col-span-2">
+        <span class="label">Time Period</span>
+        <BaseSelect :model-value="selectedPeriod" :options="timePeriodOptions" :searchable="false" aria-label="Time period" @update:model-value="selectTimePeriod" />
+      </label>
+      <div v-else-if="!hideTimePeriod">
         <label class="label">Time Period</label>
         <div class="relative" data-dropdown="timePeriod">
           <button
@@ -49,27 +53,21 @@
 
       <div v-if="!hideTimePeriod && selectedPeriod === 'custom'">
         <label for="startDate" class="label">Start Date</label>
-        <input
+        <BaseDatePicker
           id="startDate"
           v-model="filters.startDate"
-          type="date"
-          class="input"
-          @keydown.enter="applyFilters"
-        />
+          @keydown.enter="applyFilters" />
       </div>
 
       <div v-if="!hideTimePeriod && selectedPeriod === 'custom'">
         <label for="endDate" class="label">End Date</label>
-        <input
+        <BaseDatePicker
           id="endDate"
           v-model="filters.endDate"
-          type="date"
-          class="input"
-          @keydown.enter="applyFilters"
-        />
+          @keydown.enter="applyFilters" />
       </div>
 
-      <div>
+      <div v-if="!periodOnly">
         <label class="label">Strategy</label>
         <div class="relative" data-dropdown="strategy">
           <button
@@ -123,7 +121,7 @@
         </div>
       </div>
 
-      <div>
+      <div v-if="!periodOnly">
         <label class="label">Setup</label>
         <div class="relative" data-dropdown="setup">
           <button
@@ -196,7 +194,7 @@
     />
 
     <!-- Second Row of Basic Filters -->
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div v-if="!periodOnly" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
       <div>
         <label class="label">Trade Status</label>
         <div class="relative" data-dropdown="status">
@@ -302,8 +300,10 @@
       </div>
     </div>
 
+    <slot />
+
     <!-- Advanced filters toggle -->
-    <div class="pt-2">
+    <div v-if="!periodOnly" class="pt-2">
       <button
         type="button"
         @click.stop.prevent="showAdvanced = !showAdvanced"
@@ -324,13 +324,13 @@
     </div>
 
     <!-- Advanced filters (collapsible, Pro only) -->
-    <div v-if="showAdvanced && showProLock" class="border-t border-gray-200 dark:border-gray-700 pt-4">
+    <div v-if="!periodOnly && showAdvanced && showProLock" class="border-t border-gray-200 dark:border-gray-700 pt-4">
       <ProUpgradePrompt
         variant="compact"
         description="Filter by sector, price, quantity, P&L, hold time, broker, day of week, market session, and quality grade with Pro."
       />
     </div>
-    <div v-else-if="showAdvanced && isProUser" class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-6">
+    <div v-else-if="!periodOnly && showAdvanced && isProUser" class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-6">
       <!-- Range Filters and Timing & Options - Side by Side -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <!-- Range Filters Group -->
@@ -761,17 +761,48 @@
               </div>
             </div>
           </div>
+
+          <!-- Playbook Review -->
+          <div>
+            <label class="label">Playbook Review</label>
+            <div class="relative" data-dropdown="playbookReview">
+              <button
+                @click.stop="showPlaybookReviewDropdown = !showPlaybookReviewDropdown"
+                class="input w-full text-left flex items-center justify-between"
+                type="button"
+                data-testid="playbook-review-filter"
+                data-tour="playbook-review-filter"
+              >
+                <span class="truncate">{{ getSelectedPlaybookReviewText() }}</span>
+                <svg class="h-4 w-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                </svg>
+              </button>
+              <div v-if="showPlaybookReviewDropdown" class="dropdown-menu absolute z-10 mt-1 w-full max-h-60 overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500">
+                <div
+                  v-for="option in playbookReviewOptions"
+                  :key="option.value"
+                  @click="selectPlaybookReview(option.value)"
+                  class="px-3 py-2 cursor-pointer text-sm"
+                  :class="filters.playbook_review === option.value ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300' : 'text-gray-900 dark:text-white hover:bg-gray-100 dark:hover:bg-gray-700'"
+                >
+                  {{ option.label }}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
 
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div class="min-h-[1.25rem]">
+      <span v-if="periodOnly" class="text-data-secondary">Accounts follow the global selector.</span>
+      <div v-else class="min-h-[1.25rem]">
         <div
-          v-if="filters.importId"
+          v-if="filters.importId || filters.needs_review"
           class="callout-info inline-flex items-center gap-2"
         >
-          <span>Showing trades from this import only</span>
+          <span>{{ filters.importId ? 'Showing trades from this import only' : 'Showing trades to check only' }}</span>
           <button
             type="button"
             class="font-medium text-primary-700 underline decoration-primary-300 underline-offset-2 hover:text-primary-800 dark:text-primary-300 dark:hover:text-primary-200"
@@ -785,7 +816,8 @@
         </div>
       </div>
       <div class="flex space-x-3">
-        <button @click="resetFilters" class="btn-secondary">
+        <button v-if="periodOnly" @click="selectedPeriod = 'all'; applyFilters()" class="btn-secondary">All time</button>
+        <button v-else @click="resetFilters" class="btn-secondary">
           Reset
         </button>
         <button @click="applyFilters" class="btn-primary">
@@ -797,6 +829,8 @@
 </template>
 
 <script setup>
+import BaseDatePicker from '@/components/common/BaseDatePicker.vue'
+import BaseSelect from '@/components/common/BaseSelect.vue'
 import { resolveDatePreset, monthPresetOptions } from '@/utils/datePresets'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -828,9 +862,13 @@ const props = defineProps({
   // passes this because its header already has a dedicated quick-range
   // selector and intentionally ignores date filters from this panel, so the
   // duplicate (non-functional) date picker only caused confusion (issue #350).
-  hideTimePeriod: { type: Boolean, default: false }
+  hideTimePeriod: { type: Boolean, default: false },
+  // The simulator accepts only dates and the global account. Keep other saved filters intact.
+  periodOnly: { type: Boolean, default: false },
+  // Panels that stay mounted restore the applied settings when dismissed.
+  dialogOpen: { type: Boolean, default: false }
 })
-const emit = defineEmits(['filter'])
+const emit = defineEmits(['filter', 'reset'])
 const route = useRoute()
 const router = useRouter()
 const tradesStore = useTradesStore()
@@ -852,8 +890,10 @@ function applyPeriodPreset() {
     filters.value.startDate = range.start_date
     filters.value.endDate = range.end_date
   }
+}
 
-  // Save selected period to localStorage
+// Choosing a period edits the draft. Persist only after Apply.
+function savePeriod() {
   try {
     localStorage.setItem('tradeFiltersPeriod', selectedPeriod.value)
     uiPreferencesStore.notifyChanged('tradeFiltersPeriod', selectedPeriod.value)
@@ -883,6 +923,7 @@ const showSideDropdown = ref(false)
 const showHoldTimeDropdown = ref(false)
 const showNewsDropdown = ref(false)
 const showPnlTypeDropdown = ref(false)
+const showPlaybookReviewDropdown = ref(false)
 
 // Day of week options (weekdays only - markets are closed weekends)
 const dayOfWeekOptions = [
@@ -964,7 +1005,10 @@ const holdTimeOptions = [
   { value: '4-24 hours', label: '4-24 hours' },
   { value: '1-7 days', label: '1-7 days' },
   { value: '1-4 weeks', label: '1-4 weeks' },
-  { value: '1+ months', label: '1+ months' }
+  { value: '1+ months', label: '1+ months' },
+  { value: '< 15 min', label: 'Under 15 minutes' },
+  { value: '15 min-4 hours', label: '15 minutes to 4 hours' },
+  { value: '1+ weeks', label: '1 week or more' }
 ]
 
 // News filter options
@@ -972,6 +1016,13 @@ const newsOptions = [
   { value: '', label: 'All Trades' },
   { value: 'true', label: 'With News' },
   { value: 'false', label: 'No News' }
+]
+
+// Playbook review status options (issue #435)
+const playbookReviewOptions = [
+  { value: '', label: 'All Trades' },
+  { value: 'unreviewed', label: 'Not reviewed' },
+  { value: 'reviewed', label: 'Reviewed' }
 ]
 
 // P&L type options
@@ -1085,12 +1136,14 @@ const defaultFilters = {
   broker: '', // Keep for backward compatibility
   brokers: [], // New multi-select array
   importId: '',
+  needs_review: '',
   accounts: '',
   daysOfWeek: [], // New multi-select array for days
   market_sessions: [],
   instrumentTypes: [], // New multi-select array for instrument types
   optionTypes: [], // New multi-select array for option types (call/put)
-  qualityGrades: [] // New multi-select array for quality grades
+  qualityGrades: [], // New multi-select array for quality grades
+  playbook_review: '' // 'reviewed' | 'unreviewed' | '' (all)
 }
 
 function urlHasFilterParams() {
@@ -1101,7 +1154,8 @@ function urlHasFilterParams() {
     route.query.maxPrice || route.query.minQuantity || route.query.maxQuantity ||
     route.query.holdTime || route.query.broker || route.query.brokers ||
     route.query.minHoldTime || route.query.maxHoldTime || route.query.pnlType ||
-    route.query.importId || route.query.tags || route.query.market_sessions
+    route.query.importId || route.query.needs_review || route.query.tags || route.query.market_sessions ||
+    route.query.playbook_review
   )
 }
 
@@ -1169,6 +1223,16 @@ function loadInitialFilters() {
 }
 
 const filters = ref(loadInitialFilters())
+let beforeEdit = null
+watch(() => props.dialogOpen, open => {
+  if (open) {
+    beforeEdit = { period: selectedPeriod.value, filters: JSON.parse(JSON.stringify(filters.value)) }
+  } else if (beforeEdit) {
+    selectedPeriod.value = beforeEdit.period
+    filters.value = beforeEdit.filters
+    beforeEdit = null
+  }
+})
 
 // Helper methods for multi-select dropdowns
 function getSelectedStrategyText() {
@@ -1350,6 +1414,16 @@ function selectNews(value) {
   showNewsDropdown.value = false
 }
 
+function getSelectedPlaybookReviewText() {
+  const option = playbookReviewOptions.find(o => o.value === filters.value.playbook_review)
+  return option ? option.label : 'All Trades'
+}
+
+function selectPlaybookReview(value) {
+  filters.value.playbook_review = value
+  showPlaybookReviewDropdown.value = false
+}
+
 function getSelectedPnlTypeText() {
   const option = pnlTypeOptions.find(o => o.value === filters.value.pnlType)
   return option ? option.label : 'All'
@@ -1387,10 +1461,12 @@ const activeFiltersCount = computed(() => {
   if (filters.value.holdTime) count++
   if (filters.value.brokers && filters.value.brokers.length > 0) count++
   if (filters.value.importId) count++
+  if (filters.value.needs_review) count++
   if (filters.value.daysOfWeek && filters.value.daysOfWeek.length > 0) count++
   if (filters.value.market_sessions && filters.value.market_sessions.length > 0) count++
   if (filters.value.optionTypes && filters.value.optionTypes.length > 0) count++
   if (filters.value.qualityGrades && filters.value.qualityGrades.length > 0) count++
+  if (filters.value.playbook_review) count++
   return count
 })
 
@@ -1412,11 +1488,14 @@ const activeAdvancedCount = computed(() => {
   if (filters.value.market_sessions && filters.value.market_sessions.length > 0) count++
   if (filters.value.optionTypes && filters.value.optionTypes.length > 0) count++
   if (filters.value.qualityGrades && filters.value.qualityGrades.length > 0) count++
+  if (filters.value.playbook_review) count++
   return count
 })
 
 function applyFilters() {
   if (selectedPeriod.value !== 'custom') applyPeriodPreset()
+  savePeriod()
+  beforeEdit = null
   console.log('[TradeFilters] applyFilters called')
   filters.value.accounts = selectedAccount.value || ''
   console.log('[TradeFilters] Current filters.value:', JSON.stringify(filters.value))
@@ -1466,6 +1545,7 @@ function applyFilters() {
   if (filters.value.pnlType) cleanFilters.pnlType = filters.value.pnlType
   if (filters.value.holdTime) cleanFilters.holdTime = filters.value.holdTime
   if (filters.value.importId) cleanFilters.importId = filters.value.importId
+  if (filters.value.needs_review) cleanFilters.needs_review = filters.value.needs_review
   
   // Handle multi-select brokers - convert to comma-separated
   if (filters.value.brokers.length > 0) {
@@ -1501,13 +1581,15 @@ function applyFilters() {
     cleanFilters.qualityGrades = filters.value.qualityGrades.join(',')
   }
 
+  if (filters.value.playbook_review) cleanFilters.playbook_review = filters.value.playbook_review
+
   // Save only non-empty filters to localStorage for persistence
   try {
     // Create a clean object with only non-empty values to save
     const filtersToSave = {}
     Object.keys(filters.value).forEach(key => {
       if (key === 'accounts' || key === 'date_preset') return
-      if (key === 'importId') return
+      if (key === 'importId' || key === 'needs_review') return
       const value = filters.value[key]
       // Only save non-empty values
       if (value !== '' && value !== null && value !== undefined) {
@@ -1546,6 +1628,7 @@ function applyFilters() {
 }
 
 function resetFilters() {
+  emit('reset')
   // Reset to defaults
   filters.value = { ...defaultFilters }
 
@@ -1569,10 +1652,12 @@ function resetFilters() {
 
 async function clearImportFilter() {
   filters.value.importId = ''
+  filters.value.needs_review = ''
 
-  if (route.query.importId) {
+  if (route.query.importId || route.query.needs_review) {
     const nextQuery = { ...route.query }
     delete nextQuery.importId
+    delete nextQuery.needs_review
     await router.replace({ query: nextQuery })
   }
 
@@ -1783,6 +1868,12 @@ function handleClickOutside(event) {
       showPnlTypeDropdown.value = false
     }
   }
+
+  if (showPlaybookReviewDropdown.value) {
+    if (!target.closest('[data-dropdown="playbookReview"]')) {
+      showPlaybookReviewDropdown.value = false
+    }
+  }
 }
 
 // Watch for global account filter changes and re-apply filters
@@ -1797,9 +1888,10 @@ watch(selectedAccount, () => {
   applyFilters()
 })
 
+let clickOutsideTimer
 onMounted(() => {
-  // Add click outside listener after a small delay to avoid conflicts
-  setTimeout(() => {
+  // Avoid handling the click that opened the filters.
+  clickOutsideTimer = setTimeout(() => {
     document.addEventListener('click', handleClickOutside)
   }, 100)
 
@@ -2053,13 +2145,23 @@ onMounted(() => {
     shouldApply = true
   }
 
+  if (route.query.playbook_review) {
+    filters.value.playbook_review = String(route.query.playbook_review)
+    shouldApply = true
+  }
+
   if (route.query.importId) {
     filters.value.importId = route.query.importId
     shouldApply = true
   }
 
+  if (route.query.needs_review === 'true') {
+    filters.value.needs_review = 'true'
+    shouldApply = true
+  }
+
   // Auto-expand advanced filters if any advanced filter is set
-  if (route.query.minPrice || route.query.maxPrice || route.query.minQuantity || route.query.maxQuantity || route.query.holdTime || route.query.broker || route.query.minHoldTime || route.query.maxHoldTime || route.query.daysOfWeek || route.query.market_sessions || route.query.instrumentTypes || route.query.optionTypes || route.query.qualityGrades) {
+  if (route.query.minPrice || route.query.maxPrice || route.query.minQuantity || route.query.maxQuantity || route.query.holdTime || route.query.broker || route.query.minHoldTime || route.query.maxHoldTime || route.query.daysOfWeek || route.query.market_sessions || route.query.instrumentTypes || route.query.optionTypes || route.query.qualityGrades || route.query.playbook_review) {
     showAdvanced.value = true
   }
   
@@ -2072,6 +2174,7 @@ onMounted(() => {
 
 
 onUnmounted(() => {
+  clearTimeout(clickOutsideTimer)
   document.removeEventListener('click', handleClickOutside)
 })
 </script>

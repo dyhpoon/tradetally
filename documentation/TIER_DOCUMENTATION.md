@@ -60,9 +60,9 @@ TradeTally uses a simple two-tier system: **Free** and **Pro ($8/month)**
 
 #### Behavioral Analytics Suite
 - **Revenge trading detection**
-- **Overconfidence analytics** (win streak position sizing analysis)
+- **Size after wins** (whether trade size and results change after a winning streak)
 - **Loss aversion** (holding losers too long)
-- **Trading personality typing**
+- **Trading style** (hold times, trades per active day, usual size)
 - **Behavioral alerts** (real-time)
 
 #### Health Analytics
@@ -233,7 +233,6 @@ const comparison = TierService.getTierComparison();
 - `revenge_trading_detection`
 - `overconfidence_analytics`
 - `loss_aversion`
-- `personality_typing`
 - `behavioral_alerts`
 - `health_analytics`
 - `heart_rate_tracking`

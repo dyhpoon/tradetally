@@ -29,4 +29,12 @@ describe('TradeImportWarningBadge', () => {
     })
     expect(wrapper.find('span').attributes('title')).toBe('Check quantity (Worth checking)')
   })
+
+  it.each(['expired_in_the_money', 'profit_unclear'])('asks for a check when a stored trade needs the owner (%s)', (code) => {
+    const wrapper = mount(TradeImportWarningBadge, {
+      props: { trade: { import_warnings: [{ code, message: 'Check the exit', verdict: 'review' }] } },
+    })
+    expect(wrapper.text()).toBe('Check')
+    expect(wrapper.attributes('title')).toContain('Check the exit')
+  })
 })

@@ -34,8 +34,33 @@ describe('chart display currency contracts', () => {
         expect(out.trade.native_prices.entry_price).toBe(fixture.expected.native_entry_price);
         expect(out.trade.pnl).toBeCloseTo(fixture.expected.pnl);
       }
+      if (fixture.expected.native_original_stop != null) {
+        expect(out.trade.native_prices.risk_level_history[0].old_value).toBeCloseTo(fixture.expected.native_original_stop);
+      }
       expect(out.price_scale).toBe(fixture.expected.price_scale);
     }
     expect(JSON.stringify(fixture.chart_data)).toBe(before);
   });
+});
+
+test('daily split mismatch retries hourly data without mutating or converting the original twice', async () => {
+  const basis = require('../../src/utils/stockPriceBasis');
+  const source = require('../../src/utils/splitHourlyCandles');
+  const trade = { symbol:'EXAMPLE', currency:'USD', instrumentType:'stock', entryPrice:20, exitPrice:22,
+    entryTime:'2020-01-02T15:00:00Z',exitTime:'2020-01-10T15:00:00Z',quantity:5 };
+  const input = { interval:'daily', trade, candles:[{time:1577977200,close:8200}] };
+  const original = structuredClone(input);
+  User.getSettings.mockResolvedValue({display_currency:'USD'});
+  const retry = jest.spyOn(source,'hourlyWindow').mockResolvedValue([{time:1577977200,close:20}]);
+  jest.spyOn(basis,'align').mockRejectedValueOnce(new Error('Split history does not match execution prices'))
+    .mockImplementationOnce(async (record,bars) => ({trade:record,bars,scale:1,fills:[]}));
+  try {
+    const result = await ChartService.convertTradeChartForDisplay({user:{id:'test'}},input,'USD');
+    expect(result.interval).toBe('1hour');
+    expect(result.candles[0].close).toBe(20);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(input).toEqual(original);
+  } finally {
+    jest.restoreAllMocks();
+  }
 });

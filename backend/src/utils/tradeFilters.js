@@ -59,6 +59,13 @@ function normalizeDateParam(value, name) {
   return ascii;
 }
 
+const PLAYBOOK_REVIEW_VALUES = new Set(['reviewed', 'unreviewed']);
+function normalizePlaybookReview(value) {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  return PLAYBOOK_REVIEW_VALUES.has(normalized) ? normalized : undefined;
+}
+
 // One builder per output field. Each receives (query, options) and must
 // reproduce the exact expression the inline blocks used.
 const FIELD_BUILDERS = {
@@ -97,10 +104,15 @@ const FIELD_BUILDERS = {
     return q.brokers;
   },
   importId: (q, o) => (o.normalizeStrings ? q.importId || undefined : q.importId),
+  // Trades that carry a note asking the owner to check them.
+  needs_review: (q) => q.needs_review === 'true' || undefined,
   accounts: (q) => splitList(q.accounts),
   holdTime: (q, o) => (o.normalizeStrings ? q.holdTime || undefined : q.holdTime),
   minPartials: (q) => q.minPartials,
-  maxPartials: (q) => q.maxPartials
+  maxPartials: (q) => q.maxPartials,
+  // Whether the trade has a playbook adherence review: 'reviewed' or
+  // 'unreviewed'. Anything else is ignored.
+  playbook_review: (q) => normalizePlaybookReview(q.playbook_review)
 };
 
 // Full field set, in the trade-list (getUserTrades) key order.
@@ -110,7 +122,7 @@ const ALL_FIELDS = [
   'daysOfWeek', 'market_sessions', 'instrumentTypes', 'optionTypes', 'qualityGrades',
   'side', 'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
   'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'importId', 'accounts',
-  'holdTime', 'minPartials', 'maxPartials'
+  'holdTime', 'minPartials', 'maxPartials', 'playbook_review', 'needs_review'
 ];
 
 /**
@@ -143,31 +155,28 @@ function parseTradeFilters(query = {}, options = {}) {
   return filters;
 }
 
+const TRADE_LIST_FIELDS = [
+  'symbol', 'symbolExact', 'startDate', 'endDate', 'exitStartDate', 'exitEndDate',
+  'tags', 'strategy', 'sector', 'strategies', 'setups', 'sectors', 'hasNews',
+  'daysOfWeek', 'market_sessions', 'instrumentTypes', 'optionTypes', 'qualityGrades',
+  'side', 'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
+  'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'importId', 'accounts', 'holdTime',
+  'playbook_review', 'needs_review'
+];
+
 // Per-endpoint profiles. Field order mirrors the original inline object
 // literals so JSON.stringify-based cache keys and logged shapes are unchanged.
 const tradeFilterProfiles = {
   // trade.controller getUserTrades — coerced numbers, raw broker/brokers
   // strings, exit-date range, accounts. Pagination added at the call site.
   tradeList: {
-    fields: [
-      'symbol', 'symbolExact', 'startDate', 'endDate', 'exitStartDate', 'exitEndDate',
-      'tags', 'strategy', 'sector', 'strategies', 'setups', 'sectors', 'hasNews',
-      'daysOfWeek', 'market_sessions', 'instrumentTypes', 'optionTypes', 'qualityGrades',
-      'side', 'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
-      'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'importId', 'accounts'
-    ],
+    fields: TRADE_LIST_FIELDS,
     coerceNumbers: true
   },
-  // trade.controller getTradesCount — like tradeList but no symbolExact /
-  // exit dates / accounts, and `brokers` is split into an array.
+  // trade.controller getTradesCount — the list's own fields, because this
+  // total sits next to that list. `brokers` is split into an array.
   tradeCount: {
-    fields: [
-      'symbol', 'startDate', 'endDate', 'tags', 'strategy', 'sector',
-      'strategies', 'setups', 'sectors', 'hasNews', 'daysOfWeek', 'market_sessions',
-      'instrumentTypes', 'optionTypes', 'qualityGrades', 'side',
-      'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
-      'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'importId'
-    ],
+    fields: TRADE_LIST_FIELDS,
     coerceNumbers: true,
     splitBrokers: true
   },
@@ -178,7 +187,7 @@ const tradeFilterProfiles = {
       'strategies', 'setups', 'sectors', 'hasNews', 'daysOfWeek', 'market_sessions',
       'instrumentTypes', 'optionTypes', 'qualityGrades', 'side',
       'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
-      'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers'
+      'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'playbook_review', 'needs_review'
     ],
     coerceNumbers: true,
     splitBrokers: true
@@ -203,7 +212,7 @@ const tradeFilterProfiles = {
       'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity', 'status',
       'minPnl', 'maxPnl', 'pnlType', 'broker', 'brokers', 'importId', 'accounts',
       'hasNews', 'holdTime', 'daysOfWeek', 'market_sessions',
-      'instrumentTypes', 'optionTypes', 'qualityGrades'
+      'instrumentTypes', 'optionTypes', 'qualityGrades', 'playbook_review', 'needs_review'
     ],
     normalizeBroker: true
   },
@@ -244,7 +253,9 @@ const ADVANCED_FILTER_KEYS = [
   'sector', 'sectors', 'hasNews',
   'minPrice', 'maxPrice', 'minQuantity', 'maxQuantity',
   'minPnl', 'maxPnl', 'holdTime',
-  'daysOfWeek', 'market_sessions', 'optionTypes', 'qualityGrades'
+  'daysOfWeek', 'market_sessions', 'optionTypes', 'qualityGrades',
+  // Playbooks are a Pro feature, so filtering by review status is too.
+  'playbook_review'
 ];
 
 const isActiveFilterValue = (value) => {

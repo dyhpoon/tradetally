@@ -143,6 +143,22 @@ describe('database query wrapper', () => {
     expect(attachDatabasePool).toHaveBeenCalledWith(database.pool);
   });
 
+  test('keeps Vercel import locks on a direct Neon session and regular queries on the pooler', async () => {
+    jest.resetModules();
+    process.env.SERVERLESS_RUNTIME = 'vercel';
+    process.env.DATABASE_URL = 'postgresql://ep-test-pooler.region.aws.neon.tech/db';
+    process.env.DATABASE_URL_UNPOOLED = 'postgresql://ep-test.region.aws.neon.tech/db?sslmode=require';
+    const db = require('../../src/config/database');
+    const { Pool } = require('pg');
+
+    await db.connectSession();
+    await db.connectSession();
+
+    expect(Pool).toHaveBeenCalledTimes(2);
+    expect(Pool.mock.calls[0][0].connectionString).toContain('ep-test-pooler.');
+    expect(Pool.mock.calls[1][0].connectionString).toBe('postgresql://ep-test.region.aws.neon.tech/db?sslmode=verify-full');
+  });
+
   test('preserves explicitly configured pool limits and non-Neon URLs', () => {
     jest.resetModules();
     process.env.VERCEL = '1';

@@ -9,7 +9,7 @@ const { createRateLimiter } = require('../utils/rateLimit');
 const authLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 10,
-  message: 'Too many attempts. Please try again later.'
+  message: 'Too many sign-in or signup attempts. Please try again in 15 minutes.'
 });
 
 const twoFactorLimiter = createRateLimiter({
@@ -61,6 +61,9 @@ router.get('/config', authController.getRegistrationConfig);
  *                 minLength: 8
  *               fullName:
  *                 type: string
+ *               timezone:
+ *                 type: string
+ *                 description: IANA zone of the signup browser or device (e.g. America/Chicago). Invalid or missing values fall back to UTC.
  *     responses:
  *       201:
  *         description: User registered successfully

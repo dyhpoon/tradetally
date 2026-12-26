@@ -1,5 +1,6 @@
 const { parse } = require('csv-parse/sync');
 const currencyConverter = require('../currencyConverter');
+const { readRecordCurrency } = require('./tradeCurrency');
 const { brokerParsers } = require('./brokerParsers');
 const { localizeRecords, normalizeWholeLineQuotedCsvRows, detectCurrencyColumn, redactAccountId, detectAccountColumn, extractAccountFromRecord, extractIBKRActivityStatementSection, detectBrokerFormat, findLikelyDelimitedHeaderLine, getCsvHeaderLine, getCsvSampleRows, hasProjectXOrderHistoryHeaders } = require('./detect');
 const { buildGenericValidationReason, wrapResultWithDiagnostics, attachManualReviewDiagnostics, classifyNonTradeFile } = require('./diagnostics');
@@ -7,6 +8,7 @@ const { applyTradeGrouping } = require('./grouping');
 const { parseFirstradeTransactions } = require('./parsers/firstrade');
 const { parseGenericTransactions } = require('./parsers/generic');
 const { hasDeltaOrderHistoryHeaders, parseDeltaOrderHistory } = require('./parsers/delta');
+const { hasHyperliquidFillHeaders, parseHyperliquidFills } = require('./parsers/hyperliquid');
 const { parseIBKRTransactions } = require('./parsers/ibkr');
 const { parseLightspeedTransactions } = require('./parsers/lightspeed');
 const { parseMetaTrader5History } = require('./parsers/metatrader');
@@ -15,14 +17,15 @@ const { parseQuestradeTransactions } = require('./parsers/questrade');
 const { parseSchwabTrades } = require('./parsers/schwab');
 const { decodeSierraChartActivityData, hasSierraChartExportPriceScale, isSierraChartBinary, parseSierraChartTransactions } = require('./parsers/sierraChart');
 const { parseTastytradeTransactions } = require('./parsers/tastytrade');
-const { parseThinkorswimTransactions } = require('./parsers/thinkorswim');
+const { parseThinkorswimTransactions, extractTosTradeHistoryLegGroups } = require('./parsers/thinkorswim');
+const { parseTradeStationTransactions } = require('./parsers/tradestation');
 const { parseTradervueCompletedTrades } = require('./parsers/tradervue');
 const { hasTradingViewOrderHistoryHeaders, parseTradingViewTransactions, parseTradingViewPaperTrades } = require('./parsers/tradingview');
 const { hasTradingViewHistoryHeaders, parseTradingViewHistory } = require('./parsers/tradingviewHistory');
 const { parseTradovatePerformanceReport, parseTradovateTransactions } = require('./parsers/tradovate');
 const { parseWebullTransactions } = require('./parsers/webull');
 const { normalizeSupportedBrokerRows, hasEditedOptionTransactionHeaders, normalizeEditedOptionTransactionRecord } = require('./parsers/normalizedBrokerRows');
-const { parseDate, extractDateFromFilename, parseDateTime, parseSide, normalizePositionQuantity, normalizeRecord, parseInstrumentData, parseNumeric, isValidTrade, cleanString, parseInteger } = require('./shared');
+const { createCostReader, parseQuantity, parseDate, extractDateFromFilename, parseDateTime, parseSide, normalizeRecord, parseInstrumentData, parseNumeric, isValidTrade, cleanString, parseInteger } = require('./shared');
 const { decodeIBKRFlexReport } = require('../ibkrFlexReport');
 const { normalizeCsvBuffer, stripNullCharacters } = require('./encoding');
 
@@ -53,7 +56,7 @@ async function parseIBKRRecords(inputRecords, context = {}, broker = 'ibkr', pro
   diagnostics.headerAnalysis.foundHeaders = records[0] ? Object.keys(records[0]) : [];
 
   const accountColumnName = detectAccountColumn(records);
-  const parserContext = { ...context };
+  const parserContext = { ...context, file_timezone: context.sourceTimezone || context.userTimezone || null };
   if (accountColumnName) {
     parserContext.accountColumnName = accountColumnName;
     parserContext.hasAccountColumn = true;
@@ -212,6 +215,11 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
 
     const existingPositions = context.existingPositions || {};
     const userTimezone = context.userTimezone || null;
+    // Timezone the file's clock times are in; duplicate checks compare them with
+    // stored UTC times. Only these reports can name one of their own.
+    context.file_timezone = ['thinkorswim', 'papermoney', 'ibkr', 'ibkr_trade_confirmation', 'captrader'].includes(broker)
+      ? context.sourceTimezone || userTimezone
+      : userTimezone;
     const importDateFromFileName = extractDateFromFilename(context.fileName);
     diagnostics.importDate = context.importDate || importDateFromFileName || null;
     console.log(`\n=== IMPORT CONTEXT ===`);
@@ -278,6 +286,18 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
       // This schema is self-describing even when a saved generic mapping
       // treats per-order P&L as a complete trade or disables its header row.
       const result = await parseDeltaOrderHistory(csvString, { ...context, diagnostics });
+      return wrapResultWithDiagnostics(result, diagnostics, [], userTimezone);
+    }
+    if (hasHyperliquidFillHeaders(firstHeaders)) {
+      // Hyperliquid fills are self-describing (coin, px/price, sz/size,
+      // closedPnl). Route them here whichever broker was picked; users often
+      // choose TradingView because they chart there.
+      if (!['generic', 'auto', 'hyperliquid'].includes(broker)) {
+        diagnostics.warnings.push(`Selected broker was ${broker}, but the CSV headers match Hyperliquid fills. TradeTally used the Hyperliquid parser for this import.`);
+      }
+      diagnostics.detectedBroker = 'hyperliquid';
+      diagnostics.headerAnalysis.recognizedAs = 'hyperliquid';
+      const result = await parseHyperliquidFills(csvString, { ...context, diagnostics });
       return wrapResultWithDiagnostics(result, diagnostics, [], userTimezone);
     }
     if (['projectx', 'tradingview'].includes(broker) && hasProjectXOrderHistoryHeaders(firstHeaders)) {
@@ -545,6 +565,13 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
         }
       }
 
+      // Spread rows in the Cash Balance section only carry a net price. Keep the
+      // per-leg fills from Account Trade History so they can be split into legs.
+      context.tosTradeHistoryLegGroups = extractTosTradeHistoryLegGroups(lines);
+      if (context.tosTradeHistoryLegGroups.length > 0) {
+        console.log(`[TOS] Found ${context.tosTradeHistoryLegGroups.length} fills in Account Trade History`);
+      }
+
       // Store the account number in context for use during parsing
       if (tosAccountNumber) {
         context.tosAccountNumber = tosAccountNumber;
@@ -749,6 +776,31 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
       }
     }
 
+    // Match the preview's header search without saving a file-specific offset.
+    // Only skip metadata when all three required mapped labels occur together.
+    if (context.customMapping && context.customMapping.has_header_row !== false) {
+      const { symbol_column, quantity_column, entry_price_column } = context.customMapping;
+      const required = [symbol_column, quantity_column, entry_price_column];
+      if (required.every(Boolean)) {
+        const preview = csvString.split(/\r\n|\n|\r/, 15);
+        const header = preview.findIndex(line => {
+          if (!required.every(label => line.includes(label))) return false;
+          const [fields] = parse(line, {
+            delimiter: parseOptions.delimiter, trim: true, skip_records_with_error: true
+          });
+          return fields && required.every(label => fields.includes(label));
+        });
+        if (header > 0) parseOptions.from_line = header + 1;
+      }
+    }
+
+    if (broker === 'tradestation') {
+      parseOptions.on_skip = error => {
+        diagnostics.skippedRows++;
+        diagnostics.skippedReasons.push({ row: error.lines - 1, reason: 'Malformed TradeStation CSV row' });
+      };
+    }
+
     let records;
     try {
       records = parse(csvString, parseOptions);
@@ -849,7 +901,7 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
     console.log(`Parsing ${records.length} records with ${broker} parser`);
 
     // Update diagnostics with row count and headers
-    diagnostics.totalRows = records.length;
+    diagnostics.totalRows = records.length + (broker === 'tradestation' ? diagnostics.skippedRows : 0);
     if (records.length > 0) {
       diagnostics.headerAnalysis.foundHeaders = Object.keys(records[0]);
     }
@@ -1190,126 +1242,7 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
 
     // TradeStation exports transactions, needs position tracking
     if (broker === 'tradestation') {
-      console.log('Starting TradeStation transaction parsing');
-      // Use generic transaction parser with TradeStation-specific parser
-      const parser = brokerParsers.tradestation;
-      const trades = [];
-      let rowIndex = 0;
-
-      // Convert TradeStation records to transactions then process with position tracking
-      const transactions = [];
-      for (const record of records) {
-        rowIndex++;
-        try {
-          const trade = parser(record);
-          if (trade && trade.symbol && trade.quantity && trade.entryPrice) {
-            // Convert to transaction format for position tracking
-            transactions.push({
-              symbol: trade.symbol,
-              date: trade.tradeDate,
-              datetime: trade.entryTime,
-              action: trade.side === 'buy' || trade.side === 'long' ? 'buy' : 'sell',
-              quantity: trade.quantity,
-              price: trade.entryPrice,
-              commission: trade.commission,
-              fees: trade.fees,
-              currency: trade.currency,
-              notes: trade.notes,
-              instrumentType: trade.instrumentType,
-              strikePrice: trade.strikePrice,
-              expirationDate: trade.expirationDate,
-              optionType: trade.optionType,
-              contractSize: trade.contractSize,
-              pointValue: trade.pointValue,
-              underlyingSymbol: trade.underlyingSymbol,
-              raw: record
-            });
-          }
-        } catch (error) {
-          console.error(`Error parsing TradeStation record:`, error.message);
-          diagnostics.invalidRows++;
-          diagnostics.skippedReasons.push({ row: rowIndex, reason: `Parse error: ${error.message}` });
-        }
-      }
-
-      // Process transactions with position tracking
-      const completedTrades = [];
-      const transactionsBySymbol = {};
-      const nearZeroResidualWarnings = new Set();
-
-      for (const transaction of transactions) {
-        if (!transactionsBySymbol[transaction.symbol]) {
-          transactionsBySymbol[transaction.symbol] = [];
-        }
-        transactionsBySymbol[transaction.symbol].push(transaction);
-      }
-
-      Object.values(transactionsBySymbol).forEach(symbolTransactions => {
-        symbolTransactions.sort((a, b) => new Date(a.datetime) - new Date(b.datetime));
-      });
-
-      // Process each symbol's transactions
-      for (const [symbol, symbolTransactions] of Object.entries(transactionsBySymbol)) {
-        const position = existingPositions[symbol] || { quantity: 0, trades: [] };
-        if (!existingPositions[symbol] && symbolTransactions[0]?.action === 'sell') {
-          diagnostics.warnings.push(
-            `TradeStation history for ${symbol} starts with a Sell while no prior open position was found. This may be a true short trade, or the CSV may be missing earlier opening buys.`
-          );
-        }
-
-        let currentPosition = normalizePositionQuantity(
-          position.side === 'short' ? -position.quantity : position.quantity
-        );
-
-        for (const transaction of symbolTransactions) {
-          const isBuy = transaction.action === 'buy';
-          const prevPosition = currentPosition;
-          const rawPosition = isBuy
-            ? currentPosition + transaction.quantity
-            : currentPosition - transaction.quantity;
-          currentPosition = normalizePositionQuantity(rawPosition);
-          if (rawPosition !== 0 && currentPosition === 0 && !nearZeroResidualWarnings.has(symbol)) {
-            diagnostics.warnings.push(`Ignored near-zero residual position for ${symbol} after decimal quantity matching.`);
-            nearZeroResidualWarnings.add(symbol);
-          }
-
-          // Determine if this completes a trade
-          if (prevPosition === 0) {
-            // Starting new trade
-              completedTrades.push({
-                symbol: transaction.symbol,
-                tradeDate: transaction.date,
-                entryTime: transaction.datetime,
-                entryPrice: transaction.price,
-              quantity: transaction.quantity,
-              side: isBuy ? 'long' : 'short',
-              commission: transaction.commission,
-                fees: transaction.fees || 0,
-                currency: transaction.currency,
-                broker: 'tradestation',
-                notes: transaction.notes,
-                instrumentType: transaction.instrumentType,
-                strikePrice: transaction.strikePrice,
-                expirationDate: transaction.expirationDate,
-                optionType: transaction.optionType,
-                contractSize: transaction.contractSize,
-                pointValue: transaction.pointValue,
-                underlyingSymbol: transaction.underlyingSymbol
-              });
-          } else if ((prevPosition > 0 && currentPosition <= 0) || (prevPosition < 0 && currentPosition >= 0)) {
-            // Closing or reversing position
-            const lastTrade = completedTrades[completedTrades.length - 1];
-            if (lastTrade && lastTrade.symbol === symbol && !lastTrade.exitTime) {
-              lastTrade.exitTime = transaction.datetime;
-              lastTrade.exitPrice = transaction.price;
-              lastTrade.commission += transaction.commission || 0;
-              lastTrade.fees += transaction.fees || 0;
-            }
-          }
-        }
-      }
-
-      console.log(`[SUCCESS] Parsed ${completedTrades.length} TradeStation trades`);
+      const completedTrades = parseTradeStationTransactions(records, context);
       return wrapResultWithDiagnostics(completedTrades, diagnostics, [], userTimezone);
     }
 
@@ -1468,18 +1401,10 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
     let parser;
     if (context.customMapping) {
       const mapping = context.customMapping;
-      console.log(`[CUSTOM MAPPING] Using custom mapping: ${mapping.mapping_name}`);
-      console.log(`[CUSTOM MAPPING] Column mappings:`, {
-        symbol: mapping.symbol_column,
-        side: mapping.side_column,
-        quantity: mapping.quantity_column,
-        entryPrice: mapping.entry_price_column,
-        exitPrice: mapping.exit_price_column,
-        date: mapping.entry_date_column
-      });
-
+      const readCommission = createCostReader(records, mapping.commission_column);
+      const readFees = createCostReader(records, mapping.fees_column);
       parser = (row) => {
-        const quantity = parseNumeric(row[mapping.quantity_column]);
+        const quantity = parseQuantity(row[mapping.quantity_column]);
 
         // Infer side from quantity if no side column specified
         let side;
@@ -1499,10 +1424,8 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
           exitPrice: mapping.exit_price_column ? parseNumeric(row[mapping.exit_price_column]) : null,
           quantity: Math.abs(quantity), // Use absolute value
           side: side,
-          commission: mapping.commission_column
-            ? parseNumeric(row[mapping.commission_column])
-            : (mapping.fees_column ? parseNumeric(row[mapping.fees_column]) : 0),
-          fees: mapping.fees_column ? parseNumeric(row[mapping.fees_column]) : 0,
+          commission: readCommission(row),
+          fees: readFees(row),
           pnl: mapping.pnl_column ? parseNumeric(row[mapping.pnl_column]) : null,
           notes: mapping.notes_column ? row[mapping.notes_column] : '',
           stopLoss: mapping.stop_loss_column ? parseNumeric(row[mapping.stop_loss_column]) : null,
@@ -1536,20 +1459,10 @@ async function parseCSVForBroker(fileBuffer, broker = 'generic', context = {}) {
           // Pro access) so free-tier users keep their source-currency values
           // instead of getting USD conversion for free.
           if (context.hasCurrencyColumn) {
-            const currencyFieldPatterns = ['currency', 'curr', 'ccy', 'currency_code', 'currencycode'];
-            let currency = null;
+            const currency = readRecordCurrency(record);
 
-            // Find the currency field in the record
-            for (const fieldName of Object.keys(record)) {
-              const lowerFieldName = fieldName.toLowerCase().trim();
-              if (currencyFieldPatterns.some(pattern => lowerFieldName.includes(pattern))) {
-                currency = record[fieldName];
-                break;
-              }
-            }
-
-            // Convert trade if currency is not USD
-            if (currency && currency.toString().toUpperCase().trim() !== 'USD') {
+            // Also stamps USD rows, so the import step knows they are done.
+            if (currency) {
               const tradeDate = trade.tradeDate || trade.date;
               if (!tradeDate) {
                 console.warn(`[CURRENCY] Cannot convert trade without date: ${JSON.stringify(trade)}`);

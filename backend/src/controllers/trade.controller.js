@@ -1,4 +1,7 @@
 const { isVercelRuntime, isBackgroundJobsDisabled } = require('../utils/runtimeScope');
+const pagination = require('../utils/pagination');
+const quoteChanges = require('../utils/quoteChanges');
+const { realTradeSql } = require('../utils/sampleDataSql');
 const Trade = require('../models/Trade');
 const TradeQueries = require('../services/tradeQueries');
 const User = require('../models/User');
@@ -10,7 +13,11 @@ const logger = require('../utils/logger');
 const finnhub = require('../utils/finnhub');
 const cache = require('../utils/cache');
 const AnalyticsCache = require('../services/analyticsCache');
-const { computeTradePnl } = require('../services/pnlEngine');
+const { close_expired_options } = require('../services/expiredOptionService');
+const { computeUnrealized } = require('../services/openPositionPricing');
+const { hasOwnQuote, quoteSymbol } = require('../utils/ownQuote');
+const { remaining_quantity } = require('../services/pnlEngine');
+const splitTrade = require('../services/tradeSplitService');
 const { convertForDisplay } = require('../utils/displayCurrency');
 const { computePerformanceScore } = require('../utils/performanceScore');
 
@@ -63,6 +70,8 @@ function normalizeUploadedImport(req, res) {
     throw error;
   }
 }
+const { buildPositionKey } = require('../utils/positionKeys');
+const { convertImportedTrades, markConvertedExecutions } = require('../utils/csv/tradeCurrency');
 const { buildExistingTradeIndex, classifyImportTrade } = require('../utils/importDuplicateDetection');
 const { publishInBackground } = require('../events/domainEvents');
 const { publishEnrichmentCompleted } = require('../events/enrichmentEvents');
@@ -226,18 +235,6 @@ function isUuid(value) {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-function getTradeMultiplier(trade) {
-  if ((trade.instrument_type || trade.instrumentType) === 'future') {
-    return Number(trade.point_value || trade.pointValue || 1);
-  }
-
-  if ((trade.instrument_type || trade.instrumentType) === 'option') {
-    return Number(trade.contract_size || trade.contractSize || 100);
-  }
-
-  return 1;
-}
-
 function getPositiveIntEnv(name, fallback) {
   const parsed = parseInt(process.env[name] || '', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -270,6 +267,8 @@ async function autoCalculatePostExitMAEMFE(userId, trade) {
       point_value: trade.point_value ?? trade.pointValue,
       underlying_asset: trade.underlying_asset || trade.underlyingAsset,
       contract_size: trade.contract_size ?? trade.contractSize,
+      executions: trade.executions,
+      split_adjusted: trade.split_adjusted,
       post_exit_window_override_minutes: trade.post_exit_window_override_minutes || trade.postExitWindowOverrideMinutes
     };
 
@@ -332,65 +331,10 @@ async function withTimeout(promise, timeoutMs, label) {
   }
 }
 
-function calculateRemainingOpenQuantity(trade) {
-  const executions = Array.isArray(trade.executions) ? trade.executions : [];
-  const side = String(trade.side || '').toLowerCase();
-
-  if (executions.length === 0) {
-    return trade.exit_price ? 0 : Number(trade.quantity || 0);
-  }
-
-  const { entryQty, exitQty } = executions.reduce((totals, execution) => {
-    const action = String(execution.action || execution.side || '').toLowerCase();
-    const quantity = Number(execution.quantity || 0);
-
-    if (!quantity) return totals;
-
-    if (side === 'long') {
-      if (action === 'buy') totals.entryQty += quantity;
-      if (action === 'sell') totals.exitQty += quantity;
-    } else if (side === 'short') {
-      if (action === 'sell' || action === 'short') totals.entryQty += quantity;
-      if (action === 'buy' || action === 'cover') totals.exitQty += quantity;
-    }
-
-    return totals;
-  }, { entryQty: 0, exitQty: 0 });
-
-  return Math.max(0, entryQty - exitQty);
-}
-
 function enrichOpenTradePnL(trade) {
-  const isOpen = !trade.exit_price && !trade.exit_time;
   trade.currentPrice = trade.current_price != null ? Number(trade.current_price) : null;
-  // Prefer the net open quantity derived from executions; fall back to the
-  // trade's quantity when executions aren't present (e.g. some broker syncs).
-  const remainingFromExecutions = isOpen ? calculateRemainingOpenQuantity(trade) : 0;
-  trade.remainingQuantity = isOpen
-    ? (remainingFromExecutions > 0 ? remainingFromExecutions : (Number(trade.quantity) || 0))
-    : 0;
-  trade.unrealizedPnl = null;
-  trade.unrealizedPnlPercent = null;
-
-  if (!isOpen || trade.currentPrice == null || !Number.isFinite(trade.currentPrice) || !trade.remainingQuantity) {
-    return;
-  }
-
-  const entryPrice = Number(trade.entry_price || 0);
-  if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
-    return;
-  }
-
-  const multiplier = getTradeMultiplier(trade);
-  const side = String(trade.side || '').toLowerCase();
-  const direction = side === 'short' ? -1 : 1;
-  const unrealizedPnl = (trade.currentPrice - entryPrice) * trade.remainingQuantity * multiplier * direction;
-  const costBasis = entryPrice * trade.remainingQuantity * multiplier;
-
-  trade.unrealizedPnl = unrealizedPnl;
-  trade.unrealizedPnlPercent = costBasis > 0
-    ? (unrealizedPnl / costBasis) * 100
-    : null;
+  trade.remainingQuantity = remaining_quantity(trade);
+  Object.assign(trade, computeUnrealized({ ...trade, quantity: trade.remainingQuantity }, trade.currentPrice));
 }
 
 const TRADE_DETAIL_QUOTE_TIMEOUT_MS = OPEN_POSITIONS_FINNHUB_TIMEOUT_MS;
@@ -401,8 +345,7 @@ const TRADE_LIST_QUOTE_BUDGET_MS = 500;
 
 function isOpenTradeForQuoteHydration(trade) {
   const isOpen = !trade.exit_price && !trade.exit_time;
-  const instrumentType = trade.instrument_type || trade.instrumentType || 'stock';
-  return isOpen && instrumentType !== 'option';
+  return isOpen && hasOwnQuote(trade);
 }
 
 function isFreshPositivePrice(trade) {
@@ -417,16 +360,9 @@ function isFreshPositivePrice(trade) {
 }
 
 async function persistTradeListQuote(symbol, quote) {
-  const currentPrice = Number(quote?.c);
-  if (!symbol || !Number.isFinite(currentPrice) || currentPrice <= 0) return;
-
-  const previousClose = Number(quote?.pc) || 0;
-  const priceChange = Number.isFinite(Number(quote?.d))
-    ? Number(quote.d)
-    : (previousClose > 0 ? currentPrice - previousClose : 0);
-  const percentChange = Number.isFinite(Number(quote?.dp))
-    ? Number(quote.dp)
-    : (previousClose > 0 ? (priceChange / previousClose) * 100 : 0);
+  const { current_price: currentPrice, previous_close: previousClose,
+    price_change: priceChange, percent_change: percentChange } = quoteChanges(quote);
+  if (!symbol || !(currentPrice > 0)) return;
 
   try {
     await db.query(`
@@ -468,8 +404,8 @@ async function hydrateOpenTradePrices(trades, userId) {
 
     // Do not let stale price_monitoring rows drive current unrealized P&L.
     trade.current_price = null;
-    const symbol = trade.underlying_symbol || trade.symbol;
-    if (symbol) symbolsToFetch.add(String(symbol).toUpperCase());
+    const symbol = quoteSymbol(trade);
+    if (symbol) symbolsToFetch.add(symbol);
   }
 
   if (symbolsToFetch.size === 0 || !finnhub.isConfigured()) return;
@@ -489,7 +425,7 @@ async function hydrateOpenTradePrices(trades, userId) {
 
     const persistJobs = [];
     for (const trade of openTrades) {
-      const symbol = String(trade.underlying_symbol || trade.symbol || '').toUpperCase();
+      const symbol = quoteSymbol(trade);
       const quote = quotes?.[symbol];
       const price = Number(quote?.c);
       if (!Number.isFinite(price) || price <= 0) continue;
@@ -563,7 +499,7 @@ const tradeController = {
     try {
       const { limit = 50, offset, page } = req.query;
 
-      const parsedLimit = parseInt(limit);
+      const parsedLimit = pagination({ limit }).limit;
       const parsedOffset = offset !== undefined && offset !== ''
         ? parseInt(offset)
         : (page !== undefined && page !== '' && parseInt(page) > 0
@@ -693,12 +629,13 @@ const tradeController = {
     try {
       const filters = parseTradeFilters(req.query, tradeFilterProfiles.tradeCount);
 
+      const { limit } = pagination(req.query);
       const total = await Trade.getCountWithFilters(req.user.id, filters);
       
       res.json({
         total: total,
-        limit: parseInt(req.query.limit || '50', 10),
-        totalPages: Math.ceil(total / parseInt(req.query.limit || '50', 10))
+        limit,
+        totalPages: Math.ceil(total / limit)
       });
     } catch (error) {
       next(error);
@@ -808,7 +745,7 @@ const tradeController = {
           req.user.id,
           parseTradeFilters(req.query, tradeFilterProfiles.roundTrip)
         )),
-        limit: parseInt(limit),
+        limit: pagination({ limit }).limit,
         offset: parseInt(offset)
       };
 
@@ -1098,8 +1035,8 @@ const tradeController = {
       // Open Positions table does. Non-options only (open option premiums are entered
       // manually); best-effort, so any quote failure just leaves the trade as "Open".
       const isOpenPosition = !trade.exit_price && !trade.exit_time;
-      if (isOpenPosition && trade.instrument_type !== 'option') {
-        const price = await fetchCurrentPriceForSymbol(trade.underlying_symbol || trade.symbol, req.user?.id);
+      if (isOpenPosition && hasOwnQuote(trade)) {
+        const price = await fetchCurrentPriceForSymbol(quoteSymbol(trade), req.user?.id);
         if (price != null) trade.current_price = price;
       }
       enrichOpenTradePnL(trade);
@@ -1169,7 +1106,8 @@ const tradeController = {
       if (normalizedBody.strategy !== undefined || normalizedBody.setup !== undefined) {
         console.log(`[TRADE CONTROLLER] Updating trade ${req.params.id} with strategy="${normalizedBody.strategy || 'null'}", setup="${normalizedBody.setup || 'null'}"`);
       }
-      const trade = await Trade.update(req.params.id, req.user.id, normalizedBody);
+      const trade = await require('../services/tradeReview').settleOnEdit(req.params.id, req.user.id,
+        () => Trade.update(req.params.id, req.user.id, normalizedBody));
       
       if (!trade) {
         return res.status(404).json({ error: 'Trade not found' });
@@ -1234,192 +1172,8 @@ const tradeController = {
 
   async splitTrade(req, res, next) {
     try {
-      const trade = await Trade.findById(req.params.id, req.user.id);
-
-      if (!trade) {
-        return res.status(404).json({ error: 'Trade not found or access denied' });
-      }
-
-      // Public visibility grants read access only; splitting requires ownership.
-      if (String(trade.user_id) !== String(req.user.id)) {
-        return res.status(404).json({ error: 'Trade not found or access denied' });
-      }
-
-      // Parse executions if stored as string
-      let executions = trade.executions;
-      if (typeof executions === 'string') {
-        executions = JSON.parse(executions);
-      }
-
-      if (!Array.isArray(executions) || executions.length < 2) {
-        return res.status(400).json({ error: 'Trade must have 2 or more executions to split' });
-      }
-
-      // Only allow splitting closed trades
-      if (!trade.exit_price || !trade.exit_time) {
-        return res.status(400).json({ error: 'Only closed trades with an exit price and time can be split' });
-      }
-
-      // Determine which action is entry vs exit based on trade side
-      const side = trade.side;
-      const entryAction = side === 'long' ? 'buy' : 'sell';
-      const exitAction = side === 'long' ? 'sell' : 'buy';
-
-      // Separate executions into entry and exit fills
-      const entryFills = executions.filter(e => e.action === entryAction);
-      const exitFills = executions.filter(e => e.action === exitAction);
-
-      if (entryFills.length === 0 || exitFills.length === 0) {
-        return res.status(400).json({ error: 'Trade must have both entry and exit executions to split' });
-      }
-
-      // Compute a single weighted-average exit price/time from exit fills
-      const totalExitQty = exitFills.reduce((s, e) => s + e.quantity, 0);
-      const avgExitPrice = exitFills.reduce((s, e) => s + e.price * e.quantity, 0) / totalExitQty;
-      const totalExitFees = exitFills.reduce((s, e) => s + (e.fees || 0), 0);
-      // Use the latest exit fill datetime
-      const exitTime = exitFills.reduce((latest, e) => {
-        const dt = e.datetime || '';
-        return dt > latest ? dt : latest;
-      }, '');
-
-      // Determine which entry fills to split out
-      const { execution_indices } = req.body || {};
-      let fillsToSplit;
-      let fillsToKeep;
-      let isPartialSplit = false;
-
-      if (Array.isArray(execution_indices) && execution_indices.length > 0) {
-        // Validate indices
-        for (const idx of execution_indices) {
-          if (typeof idx !== 'number' || idx < 0 || idx >= executions.length) {
-            return res.status(400).json({ error: `Invalid execution index: ${idx}` });
-          }
-          if (executions[idx].action !== entryAction) {
-            return res.status(400).json({ error: `Execution at index ${idx} is not an entry fill` });
-          }
-        }
-
-        const selectedSet = new Set(execution_indices);
-        fillsToSplit = entryFills.filter((_, i) => {
-          const originalIdx = executions.indexOf(entryFills[i]);
-          return selectedSet.has(originalIdx);
-        });
-        fillsToKeep = entryFills.filter((_, i) => {
-          const originalIdx = executions.indexOf(entryFills[i]);
-          return !selectedSet.has(originalIdx);
-        });
-
-        if (fillsToSplit.length === 0) {
-          return res.status(400).json({ error: 'No valid entry fills selected' });
-        }
-        if (fillsToKeep.length > 0) {
-          isPartialSplit = true;
-        }
-      } else {
-        // Default: split all entry fills
-        fillsToSplit = entryFills;
-        fillsToKeep = [];
-      }
-
-      const newTradeIds = [];
-      const totalSplitQty = fillsToSplit.reduce((s, e) => s + e.quantity, 0);
-
-      // Create one trade per split-out entry fill, each using the shared exit data
-      for (let i = 0; i < fillsToSplit.length; i++) {
-        const exec = fillsToSplit[i];
-        // Distribute exit fees proportionally across split fills
-        const feeShare = fillsToSplit.length > 1
-          ? totalExitFees * (exec.quantity / totalSplitQty)
-          : totalExitFees;
-
-        // Build executions array for the new trade: entry fill + proportional exit fill
-        const splitExecutions = [
-          { ...exec },
-          {
-            action: exitAction,
-            price: avgExitPrice,
-            quantity: exec.quantity,
-            datetime: exitTime || trade.exit_time,
-            fees: feeShare,
-          }
-        ];
-
-        const tradeData = {
-          symbol: trade.symbol,
-          side: trade.side,
-          broker: trade.broker,
-          strategy: trade.strategy,
-          setup: trade.setup,
-          tags: trade.tags,
-          instrumentType: trade.instrument_type || trade.instrumentType || 'stock',
-          strikePrice: trade.strike_price || trade.strikePrice,
-          expirationDate: trade.expiration_date || trade.expirationDate,
-          optionType: trade.option_type || trade.optionType,
-          contractSize: trade.contract_size || trade.contractSize,
-          underlyingSymbol: trade.underlying_symbol || trade.underlyingSymbol,
-          contractMonth: trade.contract_month || trade.contractMonth,
-          contractYear: trade.contract_year || trade.contractYear,
-          tickSize: trade.tick_size || trade.tickSize,
-          pointValue: trade.point_value || trade.pointValue,
-          underlyingAsset: trade.underlying_asset || trade.underlyingAsset,
-          accountIdentifier: trade.account_identifier || trade.accountIdentifier,
-          brokerConnectionId: trade.broker_connection_id || trade.brokerConnectionId,
-          entryTime: String(exec.datetime),
-          exitTime: String(exitTime || trade.exit_time),
-          entryPrice: exec.price,
-          exitPrice: avgExitPrice,
-          quantity: exec.quantity,
-          commission: 0,
-          fees: (exec.fees || 0) + feeShare,
-          executions: splitExecutions,
-        };
-
-        const newTrade = await Trade.create(req.user.id, tradeData, { skipAchievements: true, skipApiCalls: true, skipOptionGrouping: true });
-        newTradeIds.push(newTrade.id);
-      }
-
-      if (isPartialSplit) {
-        const selectedSet = new Set(execution_indices);
-        const remainingExecutions = executions.filter((_, i) => !selectedSet.has(i));
-
-        const splitTimezone = await getUserTimezone(req.user.id);
-        const instrumentType = trade.instrument_type || trade.instrumentType || 'stock';
-        const splitEngineResult = computeTradePnl({
-          side,
-          instrumentType,
-          contractSize: trade.contract_size || trade.contractSize || (instrumentType === 'option' ? 100 : null),
-          pointValue: trade.point_value || trade.pointValue,
-          fallbackCommission: trade.commission != null ? trade.commission : null,
-          fallbackFees: trade.fees != null ? trade.fees : null,
-          executions: remainingExecutions,
-          timezone: splitTimezone,
-          tradeId: req.params.id
-        });
-        const splitAgg = splitEngineResult.aggregate;
-
-        await db.query(
-          `UPDATE trades SET executions = $1, entry_price = $2, exit_price = $3, quantity = $4, commission = $5, fees = $6, pnl = $7, pnl_percent = $8, exit_time = $9, entry_time = $10, trade_date = $11 WHERE id = $12 AND user_id = $13`,
-          [
-            JSON.stringify(splitEngineResult.annotatedExecutions),
-            splitAgg.entry_price,
-            splitAgg.exit_price,
-            splitAgg.quantity,
-            splitAgg.commission,
-            splitAgg.fees,
-            splitAgg.pnl,
-            splitAgg.pnl_percent,
-            splitAgg.is_fully_closed ? splitAgg.exit_time : null,
-            splitAgg.entry_time,
-            splitAgg.trade_date,
-            req.params.id,
-            req.user.id
-          ]
-        );
-      } else {
-        // Delete the original grouped trade (all entries were split)
-        await Trade.delete(req.params.id, req.user.id, { skipOptionGrouping: true });
-      }
+      const { new_trade_ids: newTradeIds, original_trade_updated: isPartialSplit } =
+        await splitTrade(req.params.id, req.user.id, req.body?.execution_indices);
 
       await OptionStrategyGroupingService.rebuildUserGroupsSafe(req.user.id, 'trade split');
 
@@ -1452,6 +1206,7 @@ const tradeController = {
         trades_created: newTradeIds.length
       });
     } catch (error) {
+      if (error.isAppError) return res.status(error.statusCode).json(error.body);
       console.error('[SPLIT] Error splitting trade:', error.message);
       console.error('[SPLIT] Stack:', error.stack);
       next(error);
@@ -2090,6 +1845,9 @@ const tradeController = {
   },
 
   async importTrades(req, res, next) {
+    const { importFailureNotification, isServerFailure } = require('../services/importFailureNotification');
+    const notifyFailure = importFailureNotification(req.user.id);
+    let stage = 'input';
     try {
       console.log('=== IMPORT TRADES STARTED ===');
       console.log('User ID:', req.user.id);
@@ -2116,6 +1874,7 @@ const tradeController = {
           (upload.archiveEntry ? ` (archive entry "${upload.archiveEntry}")` : ''));
       }
 
+      stage = 'server';
       const importId = uuidv4();
       const {
         broker = 'generic',
@@ -2208,6 +1967,7 @@ const tradeController = {
           ? 'Import exceeded the 4-minute limit. Some trades may already be saved. Review this import and split remaining rows into smaller files.'
           : 'Import timeout after 10 minutes';
         let timedOut = false;
+        let rowServerFailure = false;
         let imported = 0;
         let failed = 0;
         const assertImportActive = () => {
@@ -2230,9 +1990,14 @@ const tradeController = {
           } catch (error) {
             logger.logError(`Could not record import timeout: ${error.message}`);
           }
+          if (stage !== 'completed') await notifyFailure('timeout');
         }, timeoutMs);
         
+        let unlockImports;
         try {
+          unlockImports = await require('../utils/importLock').lockImports(fileUserId, onVercel ? { wait: 0 } : undefined);
+          if (!onVercel) importTimeout.refresh?.();
+          assertImportActive();
           logger.logImport(`Starting import for user ${fileUserId}, broker: ${broker}, file: ${fileName}`);
 
           // Resolve selected account identifier early so we can scope duplicate detection per account
@@ -2248,9 +2013,10 @@ const tradeController = {
           const openPositionsParams = [fileUserId];
           let openPositionsQuery = `
             SELECT id, symbol, side, quantity, entry_price, entry_time, trade_date, commission, broker, executions,
-                   instrument_type, strike_price, expiration_date, option_type, conid
+                   instrument_type, strike_price, expiration_date, option_type, conid, account_identifier,
+                   original_entry_price_currency
             FROM trades
-            WHERE user_id = $1
+            WHERE ${realTradeSql()} AND user_id = $1
             AND exit_price IS NULL
             AND exit_time IS NULL
           `;
@@ -2258,6 +2024,9 @@ const tradeController = {
           openPositionsQuery += openPositionsAccountScope.clause;
           openPositionsParams.push(...openPositionsAccountScope.params);
           openPositionsQuery += ` ORDER BY symbol, entry_time`;
+          // New fills are in current share units, so stored ones must be too.
+          await require('../services/splitPositions').applyToTrades({ user_id: fileUserId, fetch: false }).catch(error =>
+            logger.logWarn(`Could not apply recorded splits before import: ${error.message}`));
           const openPositionsResult = await db.query(openPositionsQuery, openPositionsParams);
           logger.logImport(`Found ${openPositionsResult.rows.length} existing open positions${selectedAccountId ? ` for account ${selectedAccountId}` : ''}`);
 
@@ -2266,9 +2035,10 @@ const tradeController = {
           logger.logImport(`Fetching completed trades for duplicate detection...`);
           const completedTradesParams = [fileUserId];
           let completedTradesQuery = `
-            SELECT id, symbol, executions, instrument_type, strike_price, expiration_date, option_type, conid
+            SELECT id, symbol, executions, instrument_type, strike_price, expiration_date, option_type, conid,
+                   original_entry_price_currency
             FROM trades
-            WHERE user_id = $1
+            WHERE ${realTradeSql()} AND user_id = $1
             AND exit_price IS NOT NULL
             AND executions IS NOT NULL
           `;
@@ -2278,23 +2048,6 @@ const tradeController = {
           completedTradesQuery += ` ORDER BY symbol, entry_time`;
           const completedTradesResult = await db.query(completedTradesQuery, completedTradesParams);
           logger.logImport(`Found ${completedTradesResult.rows.length} completed trades for duplicate checking${selectedAccountId ? ` for account ${selectedAccountId}` : ''}`);
-
-          // Helper function to build composite key for options
-          // For options: symbol_strike_expiration_type (e.g., "DG_7.5_2024-02-16_put")
-          // For stocks: just symbol
-          const buildPositionKey = (row) => {
-            if (row.instrument_type === 'option' && row.strike_price && row.expiration_date && row.option_type) {
-              // Format expiration date consistently (YYYY-MM-DD)
-              const expDate = row.expiration_date instanceof Date
-                ? row.expiration_date.toISOString().split('T')[0]
-                : String(row.expiration_date).split('T')[0];
-              // Normalize strike price to remove trailing zeros (66.0000 -> 66)
-              // This ensures consistent key format between database DECIMAL and parser calculations
-              const normalizedStrike = parseFloat(row.strike_price);
-              return `${row.symbol}_${normalizedStrike}_${expDate}_${row.option_type}`;
-            }
-            return row.symbol;
-          };
 
           // Convert to context format
           const existingPositions = {};
@@ -2311,6 +2064,7 @@ const tradeController = {
                 parsedExecutions = [];
               }
             }
+            parsedExecutions = markConvertedExecutions(row, parsedExecutions);
 
             // Build composite key for options to keep different contracts separate
             const positionKey = buildPositionKey(row);
@@ -2325,6 +2079,7 @@ const tradeController = {
               tradeDate: row.trade_date,
               commission: parseFloat(row.commission) || 0,
               broker: row.broker,
+              account_identifier: row.account_identifier,
               executions: parsedExecutions,
               // Include option metadata for matching
               instrumentType: row.instrument_type,
@@ -2369,6 +2124,7 @@ const tradeController = {
                 parsedExecutions = [];
               }
             }
+            parsedExecutions = markConvertedExecutions(row, parsedExecutions);
 
             // Use composite key for options
             const executionKey = buildPositionKey(row);
@@ -2442,7 +2198,9 @@ const tradeController = {
             selectedAccountId
           };
 
+          stage = 'input';
           const parseResult = await parseCSV(fileBuffer, broker, context);
+          stage = 'server';
           assertImportActive();
 
           // Handle both old format (array) and new format (object with trades, unresolvedCusips, diagnostics)
@@ -2615,7 +2373,7 @@ const tradeController = {
               WHERE id = $2
             `, [{ error: importCheck.message, tier: importCheck.tier }, importId]);
 
-            throw new Error(importCheck.message);
+            throw Object.assign(new Error(importCheck.message), { status: 403 });
           }
 
           logger.logImport(`Tier check passed: ${importCheck.tier} tier, importing ${trades.length} trades (max per import: ${importCheck.max || 'unlimited'})`);
@@ -2624,65 +2382,10 @@ const tradeController = {
           // execution formats, notably TradingView forex order history, encode
           // the P&L currency in the symbol instead (EURJPY -> JPY). That
           // conversion is required for correct P&L and is not a tier feature.
-          const hasRequiredTradeCurrency = trades.some(trade =>
-            trade.currencyConversionRequired &&
-            (trade.originalCurrency || trade.original_currency)
-          );
-          if ((context.hasCurrencyColumn && context.currencyRecords) || hasRequiredTradeCurrency) {
-            logger.logImport('[CURRENCY] Applying currency conversion to parsed trades');
-
-            // Build a map of currency values from the original CSV records
-            const currencyMap = new Map();
-            const currencyFieldPatterns = ['currency', 'curr', 'ccy', 'currency_code', 'currencycode'];
-
-            (context.currencyRecords || []).forEach((record, index) => {
-              for (const fieldName of Object.keys(record)) {
-                const lowerFieldName = fieldName.toLowerCase().trim();
-
-                if (currencyFieldPatterns.some(pattern => lowerFieldName.includes(pattern))) {
-                  const value = record[fieldName];
-                  if (value && value.toString().trim() !== '') {
-                    const currencyValue = value.toString().toUpperCase().trim();
-                    currencyMap.set(index, currencyValue);
-                    break;
-                  }
-                }
-              }
-            });
-
-            // Convert each trade
-            const convertedTrades = [];
-            for (let i = 0; i < trades.length; i++) {
-              assertImportActive();
-              const trade = trades[i];
-              const inferredCurrency = trade.currencyConversionRequired
-                ? (trade.originalCurrency || trade.original_currency)
-                : null;
-              const currency = inferredCurrency || currencyMap.get(i) || 'USD';
-
-              if (currency && currency !== 'USD') {
-                try {
-                  // Forex P&L becomes real on the exit, so cross-currency P&L
-                  // uses that day's rate. Explicit CSV currencies retain the
-                  // established trade-date behavior.
-                  const conversionDate = inferredCurrency
-                    ? (trade.exitTime?.split('T')[0] || trade.tradeDate || trade.entryTime?.split('T')[0])
-                    : (trade.tradeDate || trade.entryTime?.split('T')[0]);
-                  const convertedTrade = await currencyConverter.convertTradeToUSD(trade, currency, conversionDate);
-                  convertedTrades.push(convertedTrade);
-                  logger.logImport(`[CURRENCY] Converted trade ${i + 1}: ${currency} to USD (rate: ${convertedTrade.exchangeRate})`);
-                } catch (error) {
-                  logger.logImport(`[CURRENCY] Failed to convert trade ${i + 1}: ${error.message}`);
-                  // Keep original trade if conversion fails
-                  convertedTrades.push(trade);
-                }
-              } else {
-                convertedTrades.push(trade);
-              }
-            }
-
-            trades = convertedTrades;
-            logger.logImport(`[CURRENCY] Completed currency conversion for ${trades.length} trades`);
+          const currencyWarnings = [];
+          trades = await convertImportedTrades(trades, context, { logger, warnings: currencyWarnings, assertImportActive });
+          if (currencyWarnings.length > 0 && parseDiagnostics) {
+            parseDiagnostics.warnings = [...(parseDiagnostics.warnings || []), ...new Set(currencyWarnings)];
           }
 
           // Apply named account fee profiles first, with the legacy broker fee
@@ -2790,7 +2493,6 @@ const tradeController = {
           };
 
           assertImportActive();
-          if (!onVercel) clearTimeout(importTimeout);
 
           // Check for existing trades to avoid duplicates
           // Scope to selected account so the same trade can exist in different accounts
@@ -2799,9 +2501,10 @@ const tradeController = {
           const existingTradesParams = [req.user.id];
           let existingTradesQuery = `
             SELECT id, symbol, entry_time, entry_price, exit_price, pnl, quantity, side, executions,
-                   instrument_type, conid, account_identifier
+                   instrument_type, strike_price, expiration_date, option_type, underlying_symbol,
+                   conid, account_identifier, broker
             FROM trades
-            WHERE user_id = $1
+            WHERE ${realTradeSql()} AND user_id = $1
           `;
 
           // Get date range from trades
@@ -2901,7 +2604,7 @@ const tradeController = {
                   existingTradeId, isUpdate, executionData, totalFees, totalFeesForSymbol,
                   totalCommission, realizedPnl,
                   pnl, pnlPercent, profitLoss, newExecutionsAdded,
-                  groupedTrades, originalNotes, existingExecutions,
+                  groupedTrades, originalNotes, existingExecutions, currency,
                   ...cleanTradeData
                 } = tradeData;
 
@@ -2944,6 +2647,7 @@ const tradeController = {
                 `Failed to import trade (symbol=${tradeData?.symbol || 'unknown'}, date=${tradeData?.tradeDate || 'unknown'}, qty=${tradeData?.quantity || 'unknown'}): ${error.message}`
               );
               logger.logError(`Error stack: ${error.stack}`);
+              if (isServerFailure(error, 'row')) rowServerFailure = true;
               failed++;
               failedTrades.push({
                 trade: tradeData,
@@ -2963,7 +2667,6 @@ const tradeController = {
           }
 
           assertImportActive();
-          if (!onVercel) clearTimeout(importTimeout);
 
           // Build error_details with diagnostics information
           const errorDetails = {
@@ -3041,6 +2744,11 @@ const tradeController = {
           if (onVercel && completion.rowCount === 0) {
             return;
           }
+          stage = 'completed';
+          if (rowServerFailure) await notifyFailure();
+          else await require('../services/inAppEvents').importResult(fileUserId, importId, {
+            imported, failed, review: manualReviewItems.length
+          });
 
           publishInBackground('import.completed', {
             importId,
@@ -3060,6 +2768,7 @@ const tradeController = {
           }
 
           if (imported > 0) {
+            await require('../services/positionRepair').afterImport(fileUserId);
             await OptionStrategyGroupingService.rebuildUserGroupsSafe(fileUserId, 'CSV import');
           }
 
@@ -3070,19 +2779,21 @@ const tradeController = {
           } catch (cacheError) {
             console.warn('[WARNING] Failed to invalidate analytics cache:', cacheError.message);
           }
-          
-
-          if (onVercel || isBackgroundJobsDisabled()) return;
+          if (onVercel) return;
 
           // Check achievements and trigger leaderboard updates after import
           try {
             console.log('[ACHIEVEMENT] Checking achievements after import for user', fileUserId);
             const AchievementService = require('../services/achievementService');
-            const newAchievements = await AchievementService.checkAndAwardAchievements(fileUserId);
+            const newAchievements = await AchievementService.checkAndAwardAchievements(fileUserId, {
+              skipRevengeAnalysis: isBackgroundJobsDisabled()
+            });
             console.log(`[ACHIEVEMENT] Post-import achievements awarded: ${newAchievements.length}`);
           } catch (achievementError) {
             console.warn('[WARNING] Failed to check/award achievements after import:', achievementError.message);
           }
+
+          if (isBackgroundJobsDisabled()) return;
 
           // Background categorization of new symbols
           try {
@@ -3131,11 +2842,16 @@ const tradeController = {
             console.warn('[WARNING] Failed to queue news enrichment job:', error.message);
           }
         } catch (error) {
-          // Clear timeout on error
           clearTimeout(importTimeout);
+          if (stage === 'completed') {
+            logger.logError(`Post-import processing failed: ${error.message}`);
+            return;
+          }
+          if (error.code === 'IMPORT_TIMEOUT') await notifyFailure('timeout');
+          else if (rowServerFailure || isServerFailure(error, stage)) await notifyFailure();
 
           const headerLine = getCsvHeaderLine(fileBuffer);
-          if (headerLine && error.code !== 'IMPORT_TIMEOUT') {
+          if (unlockImports && headerLine && error.code !== 'IMPORT_TIMEOUT') {
             try {
               // Attempt to detect broker even though parsing failed
               const detectedBroker = detectBrokerFormat(fileBuffer);
@@ -3164,7 +2880,9 @@ const tradeController = {
             SET status = 'failed', error_details = $1, completed_at = CURRENT_TIMESTAMP,
                 trades_imported = $3, trades_failed = $4
             WHERE id = $2
-          `, [stripNullCharacters({ error: error.message, stack: error.stack }), importId, imported, failed]);
+          `, [stripNullCharacters({ error: error.message, stack: error.stack }), importId, imported, failed]).catch(err => {
+            logger.logError(`Could not record import failure: ${err.message}`);
+          });
 
           publishInBackground('import.completed', {
             importId,
@@ -3173,6 +2891,8 @@ const tradeController = {
             fileName,
             error: error.message
           }, { source: 'app.import', userId: fileUserId });
+        } finally {
+          await unlockImports?.();
         }
       });
 
@@ -3182,6 +2902,7 @@ const tradeController = {
         importLog: importLog.rows[0]
       });
     } catch (error) {
+      if (isServerFailure(error, stage)) await notifyFailure();
       next(error);
     }
   },
@@ -3200,8 +2921,19 @@ const tradeController = {
         }]);
       }
       const query = `
-        SELECT * FROM import_logs
-        WHERE id = $1 AND user_id = $2
+        SELECT current_import.*,
+          CASE WHEN current_import.status = 'completed' AND current_import.trades_imported > 0 THEN
+            current_import.id = (
+              SELECT first_import.id FROM import_logs first_import
+              WHERE first_import.user_id = current_import.user_id
+                AND first_import.status = 'completed' AND first_import.trades_imported > 0
+              ORDER BY first_import.completed_at ASC NULLS LAST, first_import.created_at ASC, first_import.id ASC
+              LIMIT 1
+            )
+            ELSE false
+          END AS is_first_successful_import
+        FROM import_logs current_import
+        WHERE current_import.id = $1 AND current_import.user_id = $2
       `;
 
       const result = await db.query(query, [req.params.importId, req.user.id]);
@@ -3221,6 +2953,9 @@ const tradeController = {
       const userId = req.user.id;
       const decisions = req.body?.decisions || [];
       const result = await AmbiguousTradeReviewService.applyManualReviewDecisions(userId, decisions);
+      if (req.body.importId && decisions.length && !result.failed) {
+        await require('../services/inAppEvents').resolve(userId, 'import_review', req.body.importId);
+      }
 
       res.json({
         success: true,
@@ -3231,22 +2966,7 @@ const tradeController = {
     }
   },
 
-  async getImportHistory(req, res, next) {
-    try {
-      const query = `
-        SELECT * FROM import_logs
-        WHERE user_id = $1
-        ORDER BY created_at DESC
-        LIMIT 20
-      `;
-
-      const result = await db.query(query, [req.user.id]);
-      
-      res.json({ imports: result.rows });
-    } catch (error) {
-      next(error);
-    }
-  },
+  getImportHistory: require('../services/importHistory'),
 
   async getCusipResolutionStatus(req, res, next) {
     try {
@@ -3331,7 +3051,7 @@ const tradeController = {
       }
 
       // Get unique stock/futures symbols for Finnhub quotes (options use Alpaca instead)
-      const stockPositions = Object.values(positionMap).filter(p => p.instrumentType !== 'option');
+      const stockPositions = Object.values(positionMap).filter(hasOwnQuote);
       const symbols = [...new Set(stockPositions.map(p => p.symbol))];
       console.log('Symbols to get quotes for:', symbols);
 
@@ -3499,7 +3219,7 @@ const tradeController = {
 
         await Promise.all(
           Object.entries(positionMap).map(async ([posKey, position]) => {
-            if (!unquoted.has(position.symbol)) return;
+            if (!hasOwnQuote(position) || !unquoted.has(position.symbol)) return;
             const quote = rawQuotes.get(position.symbol);
             if (!quote) return;
 
@@ -3558,23 +3278,21 @@ const tradeController = {
           };
         }
 
-        const quote = convertedQuotesByPosition[posKey] || quotes[position.symbol];
+        // A stock and a future can share a ticker; only one of them owns the quote.
+        const quote = hasOwnQuote(position) ? convertedQuotesByPosition[posKey] || quotes[position.symbol] : null;
 
         if (quote) {
           const currentPrice = quote.c; // Current price
-          // Account for multiplier in current value calculation
-          let valueMultiplier;
-          if (position.instrumentType === 'future') {
-            valueMultiplier = position.pointValue || 1;
-          } else {
-            valueMultiplier = 1;
+          const valueMultiplier = position.instrumentType === 'future' ? position.pointValue : 1;
+          if (!(valueMultiplier > 0)) {
+            return { ...position, currentPrice, currentValue: null, unrealizedPnL: null, unrealizedPnLPercent: null };
           }
           const currentValue = currentPrice * position.totalQuantity * valueMultiplier;
           // For short positions, profit is made when price goes down
           const unrealizedPnL = position.side === 'short'
             ? position.totalCost - currentValue
             : currentValue - position.totalCost;
-          const unrealizedPnLPercent = (unrealizedPnL / position.totalCost) * 100;
+          const unrealizedPnLPercent = position.totalCost > 0 ? (unrealizedPnL / position.totalCost) * 100 : null;
 
           return {
             ...position,
@@ -3911,6 +3629,12 @@ const tradeController = {
       // Drop Pro-only filters before keying the cache so a free user's key
       // matches the population TradeQueries actually computes.
       filters = await restrictFiltersToTier(req.user.id, filters);
+      // Onboarding needs a fresh snapshot of real trades even while the normal
+      // dashboard cache is still being invalidated after an import.
+      if (req.query.excludeSample === 'true') {
+        const analytics = await TradeQueries.getAnalytics(req.user.id, { ...filters, excludeSample: true });
+        return res.json(await withPerformanceScore(req, analytics));
+      }
       const cacheKey = TradeQueries.cacheKey(req.user.id, filters);
 
       const cached = cache.get(cacheKey);
@@ -4664,6 +4388,7 @@ const tradeController = {
         entryTime: trade.entry_time,
         exitTime: trade.exit_time,
         tradeDate: trade.trade_date,
+        split_adjusted: trade.split_adjusted,
         entryDateField: trade.entry_date,
         exitDateField: trade.exit_date,
         createdAt: trade.created_at,
@@ -4687,6 +4412,10 @@ const tradeController = {
         pnlPercent: trade.pnl_percent,
         stop_loss: trade.stop_loss,
         take_profit: trade.take_profit,
+        // Stored net R-multiple, the same value the trade detail page shows.
+        r_value: trade.r_value,
+        // Stop and target changes, so the chart can show the original stop.
+        risk_level_history: trade.risk_level_history || null,
         // Options-specific fields
         instrumentType: trade.instrument_type,
         strikePrice: trade.strike_price,
@@ -5584,8 +5313,6 @@ const tradeController = {
   // Get expired options that are still marked as open
   async getExpiredOptions(req, res, next) {
     try {
-      const today = new Date().toISOString().split('T')[0];
-
       const query = `
         SELECT
           id, symbol, underlying_symbol, quantity, entry_price, entry_time,
@@ -5593,13 +5320,14 @@ const tradeController = {
           side, strategy, notes
         FROM trades
         WHERE user_id = $1
-          AND instrument_type = 'option'
+          AND ${realTradeSql()} AND instrument_type = 'option'
           AND exit_time IS NULL
-          AND expiration_date < $2
+          AND exit_price IS NULL
+          AND expiration_date < (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
         ORDER BY expiration_date DESC, symbol
       `;
 
-      const result = await db.query(query, [req.user.id, today]);
+      const result = await db.query(query, [req.user.id]);
 
       logger.info(`Found ${result.rows.length} expired options for user ${req.user.id}`);
 
@@ -5619,9 +5347,6 @@ const tradeController = {
   async autoCloseExpiredOptions(req, res, next) {
     try {
       const { dryRun = false } = req.body;
-      const today = new Date().toISOString().split('T')[0];
-      const closedAt = new Date();
-
       // Check if user has auto-close expired options enabled
       const settingsQuery = `
         SELECT auto_close_expired_options
@@ -5644,37 +5369,28 @@ const tradeController = {
         });
       }
 
-      // First, get all expired options for this user
-      const findQuery = `
-        SELECT id, symbol, expiration_date, quantity, entry_price, contract_size
-        FROM trades
-        WHERE user_id = $1
-          AND instrument_type = 'option'
-          AND exit_time IS NULL
-          AND expiration_date < $2
-        ORDER BY expiration_date DESC
-      `;
+      const { closed: options, needs_review } = await close_expired_options('api', req.user.id, dryRun);
 
-      const expiredOptions = await db.query(findQuery, [req.user.id, today]);
-
-      if (expiredOptions.rows.length === 0) {
+      if (options.length === 0) {
         return res.json({
           success: true,
           message: 'No expired options found to close',
           closedCount: 0,
-          dryRun
+          dryRun,
+          needs_review
         });
       }
 
-      logger.info(`Found ${expiredOptions.rows.length} expired options for user ${req.user.id}. Dry run: ${dryRun}`);
+      logger.info(`Found ${options.length} expired options for user ${req.user.id}. Dry run: ${dryRun}`);
 
       if (dryRun) {
         return res.json({
           success: true,
-          message: `Would close ${expiredOptions.rows.length} expired option(s)`,
+          message: `Would close ${options.length} expired option(s)`,
           closedCount: 0,
           dryRun: true,
-          options: expiredOptions.rows.map(opt => ({
+          needs_review,
+          options: options.map(opt => ({
             id: opt.id,
             symbol: opt.symbol,
             expirationDate: opt.expiration_date,
@@ -5683,43 +5399,14 @@ const tradeController = {
         });
       }
 
-      // Auto-close all expired options
-      // Note: For LONG options expiring worthless, P&L = -entry_price (total loss)
-      //       For SHORT options expiring worthless, P&L = +entry_price (total gain - seller keeps premium)
-      const updateQuery = `
-        UPDATE trades
-        SET
-          exit_time = expiration_date + INTERVAL '16 hours',  -- Set to 4 PM ET on expiration day
-          exit_price = 0,  -- Expired worthless
-          pnl = CASE
-            WHEN side = 'long' THEN -(entry_price * quantity * COALESCE(contract_size, 100))
-            WHEN side = 'short' THEN (entry_price * quantity * COALESCE(contract_size, 100))
-            ELSE -(entry_price * quantity * COALESCE(contract_size, 100))
-          END,
-          pnl_percent = CASE
-            WHEN side = 'long' THEN -100.0
-            WHEN side = 'short' THEN 100.0
-            ELSE -100.0
-          END,
-          auto_closed = true,
-          auto_close_reason = 'option expired worthless',
-          updated_at = $1
-        WHERE user_id = $2
-          AND instrument_type = 'option'
-          AND exit_time IS NULL
-          AND expiration_date < $3
-        RETURNING id, symbol, expiration_date, side
-      `;
-
-      const result = await db.query(updateQuery, [closedAt, req.user.id, today]);
-
-      logger.info(`Auto-closed ${result.rows.length} expired options for user ${req.user.id}`, 'app');
+      logger.info(`Auto-closed ${options.length} expired options for user ${req.user.id}`, 'app');
 
       res.json({
         success: true,
-        message: `Successfully auto-closed ${result.rows.length} expired option(s)`,
-        closedCount: result.rows.length,
-        closedTrades: result.rows
+        message: `Successfully auto-closed ${options.length} expired option(s)`,
+        closedCount: options.length,
+        closedTrades: options,
+        needs_review
       });
 
     } catch (error) {
@@ -6003,7 +5690,7 @@ const tradeController = {
           t.instrument_type
         FROM trades t
         WHERE t.user_id = $1
-          AND t.exit_price IS NOT NULL
+          AND ${realTradeSql('t')} AND t.exit_price IS NOT NULL
           AND t.executions IS NOT NULL
           AND jsonb_array_length(t.executions) > 0
       `;

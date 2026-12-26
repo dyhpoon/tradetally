@@ -15,7 +15,7 @@
             Total Amount Received
           </label>
           <div class="relative">
-            <span class="absolute left-3 top-2 text-gray-500">$</span>
+            <span class="absolute left-3 top-2 text-gray-500">{{ currencySymbol }}</span>
             <input
               v-model.number="form.amount"
               type="number"
@@ -23,7 +23,7 @@
               step="0.01"
               min="0.01"
               placeholder="e.g., 125.00"
-              class="input pl-7"
+              :class="['input', currencySymbol.length > 1 ? 'pl-12' : 'pl-7']"
             />
           </div>
         </div>
@@ -43,12 +43,9 @@
           <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
             Payment Date
           </label>
-          <input
+          <BaseDatePicker
             v-model="form.paymentDate"
-            type="date"
-            required
-            class="input"
-          />
+            required />
         </div>
 
         <!-- Dividend Type -->
@@ -81,6 +78,7 @@
 </template>
 
 <script setup>
+import BaseDatePicker from '@/components/common/BaseDatePicker.vue'
 import { ref, computed } from 'vue'
 import { useInvestmentsStore } from '@/stores/investments'
 import { useCurrencyFormatter } from '@/composables/useCurrencyFormatter'
@@ -120,6 +118,7 @@ const perShare = computed(() => {
 const isValid = computed(() => {
   return (
     form.value.amount > 0 &&
+    perShare.value !== null &&
     form.value.paymentDate
   )
 })
@@ -132,8 +131,8 @@ async function handleSubmit() {
 
   try {
     await investmentsStore.recordDividend(props.holdingId, {
-      amount: form.value.amount,
-      perShare: perShare.value,
+      dividendPerShare: perShare.value,
+      sharesHeld: props.shares,
       paymentDate: form.value.paymentDate,
       dividendType: form.value.dividendType,
       notes: form.value.notes || null
@@ -147,7 +146,7 @@ async function handleSubmit() {
   }
 }
 
-const { formatCurrency: formatCurrencyBase } = useCurrencyFormatter()
+const { formatCurrency: formatCurrencyBase, currencySymbol } = useCurrencyFormatter()
 
 function formatCurrency(value) {
   return formatCurrencyBase(value, { minimumFractionDigits: 4, maximumFractionDigits: 4 })

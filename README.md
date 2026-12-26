@@ -33,7 +33,7 @@ A comprehensive trading journal and analytics platform built with Vue.js fronten
 ### Analytics & Insights
 - **AI-Powered Analytics** - Personalized trading recommendations through cloud, local, or authenticated Codex/Claude CLI providers
 - **Advanced Charts** - Performance analysis by hold time, day of week, sector, and more
-- **Behavioral Analytics** - Revenge trading detection and overconfidence tracking (Pro)
+- **Behavioral Analytics** - Revenge trading detection and a check on trade size after winning streaks (Pro)
 - **Health Tracking** - Correlate sleep, heart rate, and other health metrics with trading performance (Pro)
 
 ### Markets & Alerts
@@ -87,7 +87,7 @@ Configure these variables for each deployment environment:
 | Variable | Value or purpose |
 | --- | --- |
 | `DATABASE_URL` | Neon pooled connection, supplied by the integration |
-| `DATABASE_URL_UNPOOLED` | Direct connection used for build-time migrations |
+| `DATABASE_URL_UNPOOLED` | Direct connection used for build-time migrations and CSV import locks |
 | `BLOB_READ_WRITE_TOKEN` | Private Blob store token supplied by the integration |
 | `JWT_SECRET` | Random secret of at least 32 bytes; use separate values for preview and production |
 | `CRON_SECRET` | Random secret for authenticated image cleanup |
@@ -217,7 +217,7 @@ Comprehensive documentation is available at [docs.tradetally.io](https://docs.tr
 
 ## Star History
 
-[![TradeTally GitHub star history](.github/assets/star-history.svg)](https://github.com/GeneBO98/tradetally)
+[![TradeTally GitHub star history](https://raw.githubusercontent.com/GeneBO98/tradetally/star-history-assets/star-history.svg)](https://github.com/GeneBO98/tradetally)
 
 ## License
 

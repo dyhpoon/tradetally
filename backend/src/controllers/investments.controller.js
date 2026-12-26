@@ -7,6 +7,7 @@ const EightPillarsService = require('../services/eightPillarsService');
 const FundamentalDataService = require('../services/fundamentalDataService');
 const HoldingsService = require('../services/holdingsService');
 const PortfolioService = require('../services/portfolioService');
+const DcaReminderService = require('../services/dcaReminderService');
 const { parseReportDateRange } = require('../utils/reportDateRange');
 const RetirementService = require('../services/retirementService');
 const RetirementAffordabilityService = require('../services/retirementAffordabilityService');
@@ -14,7 +15,7 @@ const DCFValuationService = require('../services/dcfValuationService');
 const ScreenerDiscoverService = require('../services/screenerDiscoverService');
 const plaidIncomeService = require('../services/plaid/plaidIncomeService');
 const db = require('../config/database');
-const { resolveDisplayCurrency, getRatesToDisplay, scaleMoneyFields, FINANCIAL_MONEY_KEYS } = require('../utils/displayCurrency');
+const { resolveDisplayCurrency, getRatesToDisplay, getDisplayRate, scaleMoneyFields, convertForDisplay, FINANCIAL_MONEY_KEYS } = require('../utils/displayCurrency');
 const { getEnvKey } = require('../utils/envKeys');
 
 // Monetary fields (in a company's REPORTING currency) per statement shape.
@@ -35,6 +36,36 @@ const STATEMENT_MONEY_KEYS = {
     'investingCashFlow', 'financingCashFlow', 'dividendsPaid', 'stockRepurchases', 'freeCashFlow'
   ]
 };
+
+// Holdings and portfolio amounts are stored and calculated in USD. These are
+// the keys that hold money in those payloads; percentages, share counts, index
+// levels and contract multipliers are left out on purpose.
+const PORTFOLIO_MONEY_KEYS = new Set([
+  'totalValue', 'totalCostBasis', 'averageCostBasis', 'currentPrice', 'currentValue',
+  'unrealizedPnL', 'unrealizedPnl', 'totalDividends', 'totalDividendsReceived', 'totalReturn',
+  'value', // allocation slices
+  'targetValue', 'valueDelta', // rebalance plan
+  'portfolioValue', 'benchmarkValue', // performance series
+  'costPerShare', 'totalCost', // lots
+  'dividendPerShare', 'totalAmount', 'dripPrice' // dividends
+]);
+
+// Send a USD payload in the user's display currency. The services stay in USD
+// because the retirement planner, snapshots and AI context build on them.
+async function sendPortfolioJson(req, res, payload) {
+  res.json(await convertForDisplay(req, payload, { moneyKeys: PORTFOLIO_MONEY_KEYS }));
+}
+
+// Amounts typed in the display currency go back to USD before they are stored.
+async function displayUnitsPerUsd(req) {
+  const { currency, rate } = await getDisplayRate(req.user.id);
+  if (!rate) {
+    const error = new Error(`The ${currency} exchange rate is not available right now. Please try again later.`);
+    error.status = 503;
+    throw error;
+  }
+  return rate;
+}
 
 // Finnhub /stock/metric values are quoted in the profile's TRADING currency
 const TRADING_METRIC_MONEY_KEYS = [
@@ -348,6 +379,11 @@ const getFinancials = async (req, res) => {
  * GET /api/investments/statements/:symbol/:type
  * :type = 'balance-sheet' | 'income-statement' | 'cash-flow'
  */
+function incomePerShare(income, shares) {
+  return income != null && Number.isFinite(Number(income)) && Number.isFinite(Number(shares)) && shares > 0
+    ? Number(income) / Number(shares) : null;
+}
+
 const getStatement = async (req, res) => {
   try {
     const { symbol, type } = req.params;
@@ -427,20 +463,20 @@ const getStatement = async (req, res) => {
           filingDate: period.filingDate,
           // Revenue
           revenue: period.revenue,
-          costOfRevenue: period.costOfRevenue || null,
+          costOfRevenue: period.costOfRevenue ?? null,
           grossProfit: period.grossProfit,
           // Operating
-          operatingExpenses: period.operatingExpenses || null,
+          operatingExpenses: period.operatingExpenses ?? null,
           operatingIncome: period.operatingIncome,
           // Net Income
           ebit: period.ebit,
           ebitda: period.ebitda,
-          interestExpense: period.interestExpense || null,
+          interestExpense: period.interestExpense ?? null,
           netIncome: period.netIncome,
           // Per Share
-          eps: period.eps || (period.netIncome && period.sharesOutstanding ? period.netIncome / period.sharesOutstanding : null),
-          epsBasic: period.sharesBasic ? period.netIncome / period.sharesBasic : null,
-          epsDiluted: period.sharesDiluted ? period.netIncome / period.sharesDiluted : null
+          eps: period.eps ?? incomePerShare(period.netIncome, period.sharesOutstanding),
+          epsBasic: incomePerShare(period.netIncome, period.sharesBasic),
+          epsDiluted: incomePerShare(period.netIncome, period.sharesDiluted)
         }));
         break;
 
@@ -680,7 +716,7 @@ const getHoldings = async (req, res) => {
     // Automatically refresh prices to show current values
     const holdings = await HoldingsService.refreshPrices(req.user.id);
 
-    res.json(holdings);
+    await sendPortfolioJson(req, res, holdings);
   } catch (error) {
     console.error('[INVESTMENTS] Get holdings error:', error);
     res.status(500).json({ error: error.message || 'Failed to get holdings' });
@@ -703,7 +739,7 @@ const getHolding = async (req, res) => {
       return res.status(404).json({ error: 'Holding not found' });
     }
 
-    res.json(holding);
+    await sendPortfolioJson(req, res, holding);
   } catch (error) {
     console.error('[INVESTMENTS] Get holding error:', error);
     res.status(500).json({ error: error.message || 'Failed to get holding' });
@@ -722,20 +758,22 @@ const createHolding = async (req, res) => {
       return res.status(400).json({ error: 'Symbol, shares, and cost per share are required' });
     }
 
+    const rate = await displayUnitsPerUsd(req);
     const holding = await HoldingsService.createHolding(req.user.id, {
       symbol,
       shares: parseFloat(shares),
-      costPerShare: parseFloat(costPerShare),
+      costPerShare: parseFloat(costPerShare) / rate,
       purchaseDate,
       notes,
       broker,
       accountIdentifier
     });
 
-    res.status(201).json(holding);
+    res.status(201);
+    await sendPortfolioJson(req, res, holding);
   } catch (error) {
     console.error('[INVESTMENTS] Create holding error:', error);
-    res.status(500).json({ error: error.message || 'Failed to create holding' });
+    res.status(error.status || 500).json({ error: error.message || 'Failed to create holding' });
   }
 };
 
@@ -753,7 +791,7 @@ const updateHolding = async (req, res) => {
       sector
     });
 
-    res.json(holding);
+    await sendPortfolioJson(req, res, holding);
   } catch (error) {
     console.error('[INVESTMENTS] Update holding error:', error);
     res.status(500).json({ error: error.message || 'Failed to update holding' });
@@ -791,7 +829,7 @@ const getLots = async (req, res) => {
   try {
     const lots = await HoldingsService.getLots(req.user.id, req.params.id);
 
-    res.json(lots);
+    await sendPortfolioJson(req, res, lots);
   } catch (error) {
     console.error('[INVESTMENTS] Get lots error:', error);
     res.status(500).json({ error: error.message || 'Failed to get lots' });
@@ -810,19 +848,21 @@ const addLot = async (req, res) => {
       return res.status(400).json({ error: 'Shares and cost per share are required' });
     }
 
+    const rate = await displayUnitsPerUsd(req);
     const lot = await HoldingsService.addLot(req.user.id, req.params.id, {
       shares: parseFloat(shares),
-      costPerShare: parseFloat(costPerShare),
+      costPerShare: parseFloat(costPerShare) / rate,
       purchaseDate,
       broker,
       accountIdentifier,
       notes
     });
 
-    res.status(201).json(lot);
+    res.status(201);
+    await sendPortfolioJson(req, res, lot);
   } catch (error) {
     console.error('[INVESTMENTS] Add lot error:', error);
-    res.status(500).json({ error: error.message || 'Failed to add lot' });
+    res.status(error.status || 500).json({ error: error.message || 'Failed to add lot' });
   }
 };
 
@@ -881,7 +921,7 @@ const getDividends = async (req, res) => {
   try {
     const dividends = await HoldingsService.getDividendHistory(req.user.id, req.params.id);
 
-    res.json(dividends);
+    await sendPortfolioJson(req, res, dividends);
   } catch (error) {
     console.error('[INVESTMENTS] Get dividends error:', error);
     res.status(500).json({ error: error.message || 'Failed to get dividends' });
@@ -911,21 +951,23 @@ const recordDividend = async (req, res) => {
       });
     }
 
+    const rate = await displayUnitsPerUsd(req);
     const dividend = await HoldingsService.recordDividend(req.user.id, req.params.id, {
-      dividendPerShare: parseFloat(dividendPerShare),
+      dividendPerShare: parseFloat(dividendPerShare) / rate,
       sharesHeld: parseFloat(sharesHeld),
       paymentDate,
       exDividendDate,
       isDrip,
       dripShares: dripShares ? parseFloat(dripShares) : null,
-      dripPrice: dripPrice ? parseFloat(dripPrice) : null,
+      dripPrice: dripPrice ? parseFloat(dripPrice) / rate : null,
       notes
     });
 
-    res.status(201).json(dividend);
+    res.status(201);
+    await sendPortfolioJson(req, res, dividend);
   } catch (error) {
     console.error('[INVESTMENTS] Record dividend error:', error);
-    res.status(500).json({ error: error.message || 'Failed to record dividend' });
+    res.status(error.status || 500).json({ error: error.message || 'Failed to record dividend' });
   }
 };
 
@@ -950,7 +992,7 @@ const getPortfolioOverview = async (req, res) => {
   try {
     const options = buildPortfolioOptions(req.query);
     const overview = await PortfolioService.getOverview(req.user.id, options);
-    res.json(overview);
+    await sendPortfolioJson(req, res, overview);
 
     // Alert persistence is ancillary to the overview payload. Running it after
     // the response removes an otherwise invisible rebalance/performance wait
@@ -972,7 +1014,7 @@ const getPortfolioOverview = async (req, res) => {
 const getPortfolioPositions = async (req, res) => {
   try {
     const positions = await PortfolioService.getPositions(req.user.id, buildPortfolioOptions(req.query));
-    res.json(positions);
+    await sendPortfolioJson(req, res, positions);
   } catch (error) {
     console.error('[INVESTMENTS] Portfolio positions error:', error);
     res.status(error.status || 500).json({ error: error.message || 'Failed to get portfolio positions' });
@@ -986,7 +1028,7 @@ const getPortfolioPositions = async (req, res) => {
 const getPortfolioPerformance = async (req, res) => {
   try {
     const performance = await PortfolioService.getPerformance(req.user.id, buildPortfolioOptions(req.query));
-    res.json(performance);
+    await sendPortfolioJson(req, res, performance);
   } catch (error) {
     console.error('[INVESTMENTS] Portfolio performance error:', error);
     res.status(error.status || 500).json({ error: error.message || 'Failed to get portfolio performance' });
@@ -1000,7 +1042,7 @@ const getPortfolioPerformance = async (req, res) => {
 const getPortfolioRebalance = async (req, res) => {
   try {
     const rebalance = await PortfolioService.getRebalancePlan(req.user.id, buildPortfolioOptions(req.query));
-    res.json(rebalance);
+    await sendPortfolioJson(req, res, rebalance);
   } catch (error) {
     console.error('[INVESTMENTS] Portfolio rebalance error:', error);
     res.status(500).json({ error: error.message || 'Failed to get rebalance plan' });
@@ -1064,6 +1106,74 @@ const updatePortfolioPreferences = async (req, res) => {
 };
 
 /**
+ * Get DCA reminder settings
+ * GET /api/investments/portfolio/dca-reminder
+ */
+const getDcaReminder = async (req, res) => {
+  try {
+    const reminder = await DcaReminderService.getReminder(req.user.id);
+    res.json({ reminder });
+
+    if (reminder && reminder.is_due && reminder.notify_in_app) {
+      DcaReminderService.evaluateDueReminder(req.user.id).catch(error => {
+        console.warn('[INVESTMENTS] Background DCA reminder evaluation failed:', error.message);
+      });
+    }
+  } catch (error) {
+    console.error('[INVESTMENTS] Get DCA reminder error:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to get DCA reminder' });
+  }
+};
+
+/**
+ * Create or update DCA reminder settings
+ * PUT /api/investments/portfolio/dca-reminder
+ */
+const updateDcaReminder = async (req, res) => {
+  try {
+    const reminder = await DcaReminderService.upsertReminder(req.user.id, req.body || {});
+    res.json({ reminder });
+
+    if (reminder && reminder.is_due && reminder.notify_in_app) {
+      DcaReminderService.evaluateDueReminder(req.user.id).catch(error => {
+        console.warn('[INVESTMENTS] Background DCA reminder evaluation failed:', error.message);
+      });
+    }
+  } catch (error) {
+    console.error('[INVESTMENTS] Update DCA reminder error:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to update DCA reminder' });
+  }
+};
+
+/**
+ * Mark current DCA contribution as completed and advance next_due_date
+ * POST /api/investments/portfolio/dca-reminder/complete
+ */
+const completeDcaReminder = async (req, res) => {
+  try {
+    const reminder = await DcaReminderService.completeReminder(req.user.id);
+    res.json({ reminder });
+  } catch (error) {
+    console.error('[INVESTMENTS] Complete DCA reminder error:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to complete DCA reminder' });
+  }
+};
+
+/**
+ * Delete DCA reminder settings
+ * DELETE /api/investments/portfolio/dca-reminder
+ */
+const deleteDcaReminder = async (req, res) => {
+  try {
+    const result = await DcaReminderService.deleteReminder(req.user.id);
+    res.json(result);
+  } catch (error) {
+    console.error('[INVESTMENTS] Delete DCA reminder error:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to delete DCA reminder' });
+  }
+};
+
+/**
  * Set (or clear) the target allocation for a symbol. Works for any position,
  * including positions derived purely from open trades (no holding required).
  * PUT /api/investments/portfolio/targets
@@ -1090,7 +1200,7 @@ const setPortfolioTarget = async (req, res) => {
 const getPortfolioSummary = async (req, res) => {
   try {
     const overview = await PortfolioService.getOverview(req.user.id, buildPortfolioOptions(req.query));
-    res.json({
+    await sendPortfolioJson(req, res, {
       holdingCount: overview.positionCount,
       totalValue: overview.totalValue,
       totalCostBasis: overview.totalCostBasis,
@@ -1863,6 +1973,10 @@ module.exports = {
   backfillPortfolioSnapshots,
   getPortfolioPreferences,
   updatePortfolioPreferences,
+  getDcaReminder,
+  updateDcaReminder,
+  completeDcaReminder,
+  deleteDcaReminder,
   setPortfolioTarget,
   getPortfolioSummary,
   refreshPrices,

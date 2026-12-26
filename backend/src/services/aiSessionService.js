@@ -2,9 +2,11 @@ const { instructionsForPrompt } = require('../utils/aiAnalysisInstructions');
 const { loadImageContext, describeImageContext } = require('./aiImageContext');
 const db = require('../config/database');
 const Trade = require('../models/Trade');
+const { profitFactorText } = require('../utils/profitFactor');
 const TradeQueries = require('./tradeQueries');
 const { isPositionGroupingEnabled, hasBrokerageOrder } = require('../utils/positionGrouping');
 const AICreditService = require('./aiCreditService');
+const { EVIDENCE_RULES } = require('../utils/aiEvidenceRules');
 const AIProvider = require('../utils/aiProvider');
 const { userAISettings, coalesceSettingsBundle } = require('../utils/aiSettings');
 const TierService = require('./tierService');
@@ -75,6 +77,7 @@ class AISessionService {
 
     return {
       provider,
+      user_id: aiSettings.user_id,
       apiKey: classifier.apiKey || (sameProviderAsWorkModel ? aiSettings.apiKey : ''),
       apiUrl: classifier.apiUrl || (sameProviderAsWorkModel ? aiSettings.apiUrl : ''),
       modelName: classifier.modelName || this.getClassifierModelName(provider) || aiSettings.modelName
@@ -541,7 +544,7 @@ ${profileSection}TRADING PERFORMANCE METRICS:
 - Win Rate: ${metrics.win_rate}%
 - Total Trades: ${metrics.trade_count}
 - Average Trade P&L: ${sym}${metrics.avg_pnl}
-- Profit Factor: ${metrics.profit_factor}
+- Profit Factor: ${profitFactorText(metrics.profit_factor)}
 - Best Trade: ${sym}${metrics.best_trade}
 - Worst Trade: ${sym}${metrics.worst_trade}
 ${positionGroupingNote}
@@ -567,13 +570,15 @@ ${sampleTrades.best?.map(formatSampleResult).join('\n') || 'N/A'}
 WORST TRADES:
 ${sampleTrades.worst?.map(formatSampleResult).join('\n') || 'N/A'}
 
-Please provide a comprehensive analysis with:
-1. **STRENGTHS**: What the trader is doing well
-2. **WEAKNESSES**: Areas needing improvement with specific examples
-3. **RISK MANAGEMENT**: Assessment of risk management practices
-4. **ENTRY/EXIT STRATEGY**: Analysis of timing and execution
-5. **TIME PATTERNS**: Best and worst trading times/days
-6. **PERSONALIZED ACTION PLAN**: 5-7 specific, actionable recommendations
+${EVIDENCE_RULES}
+
+Please provide an analysis with these sections. Keep a section to one line when the data supports nothing more:
+1. **WHAT IS WORKING**: Up to 3 points the data supports, each with its counts
+2. **WHAT TO REVIEW**: Up to 3 points the data supports, each with its counts and examples
+3. **RISK MANAGEMENT**: What the data shows about risk management practices
+4. **ENTRY/EXIT STRATEGY**: What the data shows about timing and execution
+5. **TIME PATTERNS**: Times or days that differ from the rest, naming how many trades each rests on. Leave out any with too few trades to compare.
+6. **ACTION PLAN**: Up to 5 specific things to check or test
 
 Keep recommendations specific and data-driven. Use bullet points for clarity.`;
 
@@ -1039,19 +1044,19 @@ The following labeled quality inputs were included in this AI request. Treat aut
 ${this.formatQualityContextForPrompt(qualityContext)}
 
 ${positionGroup ? `Please structure the response with:
-1. **Verdict**: A concise diagnosis of why this strategy succeeded or underperformed — structure, strikes, timing — or the biggest risk if it is still open.
+1. **Verdict**: What most plausibly shaped this strategy's result — structure, strikes, timing — or the biggest risk if it is still open. One position cannot show a habit, so judge this trade, not the trader.
 2. **Structure Analysis**: Strike selection, spread width, net credit/debit versus maximum risk, defined risk-reward of the combined position, and expiration choice.
 3. **Technical & Timing**: Underlying trend/context at entry, exit timing, and how the combined position was managed.
 4. **News & Sector Context**: How the linked news sentiment/events and sector/company data may have affected the setup.
-5. **Process Mistakes**: Sizing, plan adherence, psychology, or timing issues — judged at the strategy level, not per leg.
+5. **Process Issues**: Sizing, plan adherence or timing issues visible in the data, judged at the strategy level, not per leg. Mention emotions only if the trader wrote about them in the notes.
 6. **What To Do Next Time**: 3-5 concrete improvements tied to this exact strategy.` : `Please structure the response with:
-1. **Verdict**: A concise diagnosis of the most likely reason this trade underperformed or the biggest risk if it is still open.
+1. **Verdict**: What most plausibly shaped this trade's result, or the biggest risk if it is still open. One trade cannot show a habit, so judge this trade, not the trader.
 2. **Technical Analysis**: Entry location, trend/context, stop/target placement, risk-reward, timing, MAE/MFE, and execution quality.
 3. **News & Sector Context**: How the linked news sentiment/events and sector/company data may have affected the setup.
-4. **Process Mistakes**: Specific rule, psychology, sizing, timing, or plan-adherence issues visible in the data.
+4. **Process Issues**: Rule, sizing, timing or plan-adherence issues visible in the data. Mention emotions only if the trader wrote about them in the notes.
 5. **What To Do Next Time**: 3-5 concrete improvements tied to this exact trade.`}
 
-Be direct, data-driven, and specific. Do not give generic trading advice.`;
+Be direct, data-driven, and specific. Do not give generic trading advice. Do not guess at the trader's motives or emotions, and do not promise that a change will improve results.`;
   }
 
   /**
@@ -1114,7 +1119,7 @@ Be direct, data-driven, and specific. Do not give generic trading advice.`;
       currency: await AICurrency.forUser(userId).catch(() => null),
       // Symbol-level market data is already in the trade summary; the
       // portfolio sections are what analysis needs.
-      sections: ['profile', 'observed', 'behavior', 'personality', 'edge', 'playbooks', 'risk']
+      sections: ['profile', 'observed', 'behavior', 'edge', 'playbooks', 'risk']
     });
     try {
       const profileResult = await db.query(
@@ -1344,6 +1349,8 @@ GUIDELINES:
 - Be direct and conversational. Use headings or bullet points only when they make the answer clearer, and do not restate data unless it supports a point.
 
 ${AITraderContext.focusGuidelines()}
+
+${EVIDENCE_RULES}
 
 ${this.buildTopicScopeRule()}
 
@@ -1625,7 +1632,7 @@ ${clipped}`;
   // ---------------------------------------------------------------------------
 
   // Same portfolio sections the original analysis rendered (createSession).
-  static FOLLOWUP_DOSSIER_SECTIONS = ['profile', 'observed', 'behavior', 'personality', 'edge', 'playbooks', 'risk'];
+  static FOLLOWUP_DOSSIER_SECTIONS = ['profile', 'observed', 'behavior', 'edge', 'playbooks', 'risk'];
   // Bookkeeping keys stored next to the filters that are not trade filters.
   static SESSION_NON_FILTER_KEYS = ['request_id', 'analysisType', 'tradeId', 'title', 'limit', 'offset'];
   static FOLLOWUP_SCOPE_MAX_CHARS = 400;
@@ -1691,8 +1698,7 @@ ${clipped}`;
 
     const current = await this.settleFollowupSection('current figures', () => {
       const stats = AIChatContext.summarizeAnalytics(analytics, currency);
-      const pf = Number(stats.profit_factor ?? 0);
-      const profitFactor = pf >= 999 ? 'N/A (no losses)' : pf.toFixed(2);
+      const profitFactor = profitFactorText(stats.profit_factor ?? 0);
       return [
         `CURRENT FIGURES FOR THE ANALYZED SET (recomputed now, ${today}; same filters as the report):`,
         `- Closed trades: ${stats.total_trades}`,
@@ -1999,7 +2005,7 @@ FIGURES FROM THE ORIGINAL REPORT (stored ${reportDate}):
 - Total P&L: ${fmtStored(tradeSummary.metrics?.total_pnl)}
 - Win Rate: ${tradeSummary.metrics?.win_rate ?? 'N/A'}%
 - Total Trades: ${tradeSummary.metrics?.trade_count ?? 'N/A'}
-- Profit Factor: ${tradeSummary.metrics?.profit_factor ?? 'N/A'}
+- Profit Factor: ${profitFactorText(tradeSummary.metrics?.profit_factor)}
 ${tradeSummary.metrics?.best_trade !== undefined ? `- Best / Worst Trade: ${fmtStored(tradeSummary.metrics.best_trade)} / ${fmtStored(tradeSummary.metrics.worst_trade)}\n` : ''}${tradeSummary.position_grouping?.enabled ? '- Position grouping is enabled: multi-leg option strategies are counted as single positions, so trade counts and win rate are per position, not per leg.\n' : ''}${block(performance.current)}${block(performance.extremes)}${tradeQuery?.text ? `\n${tradeQuery.text}\n- This matched set is drawn from inside the analyzed set above.\n` : ''}${marketSection}
 CONVERSATION HISTORY:
 ${conversationHistory}
@@ -2469,6 +2475,7 @@ Please provide a helpful, specific response to the user's question. Reference th
     }
 
     return {
+      user_id: userId,
       ai_analysis_instructions,
       apiKey,
       modelName,

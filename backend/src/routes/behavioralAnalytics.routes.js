@@ -17,8 +17,15 @@ router.get('/dashboard-summary', behavioralAnalyticsController.getDashboardSumma
 // Behavioral analytics is a Pro feature - enforce tier requirement
 router.use(requiresTier('pro'));
 
+router.use('/strategies', require('./strategyLibrary.routes'));
+router.get('/discipline-simulator', behavioralAnalyticsController.getDisciplineSimulator);
+router.post('/discipline-simulator/summary', behavioralAnalyticsController.createDisciplineSimulatorSummary);
+
 // Get behavioral analytics overview
 router.get('/overview', behavioralAnalyticsController.getOverview);
+
+// Plain-language summary of trading habits for the Patterns tab
+router.get('/story', behavioralAnalyticsController.getStory);
 
 // Get revenge trading analysis
 router.get('/revenge-trading', behavioralAnalyticsController.getRevengeTradeAnalysis);
@@ -44,9 +51,6 @@ router.post('/analyze-trade', behavioralAnalyticsController.analyzeTrade);
 // Check if user should be blocked from trading
 router.get('/trade-block-status', behavioralAnalyticsController.getTradeBlockStatus);
 
-// Get behavioral insights and recommendations
-router.get('/insights', behavioralAnalyticsController.getInsights);
-
 // Analyze historical trades for behavioral patterns
 router.post('/analyze-historical', behavioralAnalyticsController.analyzeHistoricalTrades);
 
@@ -62,25 +66,11 @@ router.post('/revenge-trades/:revengeTradeId/analyze-tick-data', behavioralAnaly
 // Get tick data for a specific symbol and time
 router.get('/tick-data/:symbol/:datetime', behavioralAnalyticsController.getTickData);
 
-// Overconfidence analytics routes
-router.get('/overconfidence', behavioralAnalyticsController.getOverconfidenceAnalysis);
-router.post('/overconfidence/analyze-historical', behavioralAnalyticsController.analyzeOverconfidenceHistoricalTrades);
-router.post('/overconfidence/regenerate-ai', behavioralAnalyticsController.regenerateOverconfidenceAIRecommendations);
-router.get('/overconfidence/settings', behavioralAnalyticsController.getOverconfidenceSettings);
-router.put('/overconfidence/settings', behavioralAnalyticsController.updateOverconfidenceSettings);
-router.post('/overconfidence/detect-realtime', behavioralAnalyticsController.detectOverconfidenceInRealTime);
-router.get('/overconfidence/:eventId/trades', behavioralAnalyticsController.getOverconfidenceEventTrades);
-
 // Loss aversion analytics routes
 router.get('/loss-aversion', behavioralAnalyticsController.getLossAversionAnalysis);
 router.get('/loss-aversion/trends', behavioralAnalyticsController.getLossAversionTrends);
 router.get('/loss-aversion/latest', behavioralAnalyticsController.getLatestLossAversionMetrics);
 router.get('/loss-aversion/complete', behavioralAnalyticsController.getCompleteLossAversionAnalysis);
 router.get('/loss-aversion/top-missed-trades', behavioralAnalyticsController.getTopMissedTrades);
-
-// Trading personality profiling routes
-router.get('/personality', behavioralAnalyticsController.getPersonalityAnalysis);
-router.get('/personality/latest', behavioralAnalyticsController.getLatestPersonalityProfile);
-router.get('/personality/drift', behavioralAnalyticsController.getPersonalityDrift);
 
 module.exports = router;

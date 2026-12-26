@@ -1,6 +1,7 @@
-const { isExecutionDuplicate } = require('../dedup');
+const { isExecutionDuplicateMultiKey } = require('../dedup');
+const { findExistingPosition, positionLookupKeys, optionPositionKey } = require('../../positionKeys');
 const { extractAccountFromRecord } = require('../detect');
-const { parseDate, parseDateTime, getExecutionTimeBounds, cleanString, parseInstrumentData, parseNumeric } = require('../shared');
+const { normalizePositionQuantity, addQuantity, parseQuantity, parseDate, parseDateTime, getExecutionTimeBounds, cleanString, parseInstrumentData, parseNumeric } = require('../shared');
 
 
 async function parsePaperMoneyTransactions(records, existingPositions = {}, context = {}) {
@@ -66,14 +67,25 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
   };
 
   // First, parse all trade transactions from the filled orders
+  let lastExecTime = '';
+  let lastOrderUnfilled = '';
   for (const [recordIndex, record] of records.entries()) {
     const rowIndex = recordIndex + 1;
     try {
       const symbol = cleanString(record.Symbol);
       const side = record.Side ? record.Side.toLowerCase() : '';
-      const quantity = Math.abs(parseNumeric(record.Qty, 0));
+      const quantity = Math.abs(parseQuantity(record.Qty));
       const price = parseNumeric(record.Price ?? record.PRICE ?? record['Net Price'], NaN);
-      const execTime = record['Exec Time'] || record['Time Placed'] || '';
+      // Spread orders list each leg on its own row; only the first leg carries
+      // Exec Time, so later legs inherit the time of the leg above.
+      const ownExecTime = record['Exec Time'] || record['Time Placed'] || '';
+      const looksLikeLeg = !ownExecTime && !cleanString(record.Spread || '') && symbol && side;
+      if (looksLikeLeg && lastOrderUnfilled) {
+        recordSkip(rowIndex, `Order not filled (status: ${lastOrderUnfilled})`, true);
+        continue;
+      }
+      const execTime = ownExecTime || (looksLikeLeg ? lastExecTime : '');
+      if (ownExecTime) { lastExecTime = ownExecTime; lastOrderUnfilled = ''; }
       const posEffect = record['Pos Effect'] || '';
       const type = record.Type || 'STOCK';
       const status = cleanString(record.Status || '').toUpperCase();
@@ -81,6 +93,8 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
       if (status && !['FILLED', 'EXECUTED'].includes(status)) {
         console.log(`Skipping PaperMoney order with non-filled status: ${status}`);
         recordSkip(rowIndex, `Order not filled (status: ${status})`, true);
+        // Legs listed under an unfilled order did not fill either.
+        if (ownExecTime) { lastExecTime = ''; lastOrderUnfilled = status; }
         continue;
       }
 
@@ -176,7 +190,11 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
   for (const transaction of transactions) {
     const instrumentData = transaction.instrumentData || parseInstrumentData(transaction.symbol);
     transaction.groupKey = instrumentData.instrumentType === 'option'
-      ? `${transaction.symbol}_${instrumentData.expirationDate}_${instrumentData.optionType}_${instrumentData.strikePrice}`
+      ? optionPositionKey(transaction.symbol, {
+        strike_price: instrumentData.strikePrice,
+        expiration_date: instrumentData.expirationDate,
+        option_type: instrumentData.optionType
+      })
       : transaction.symbol;
 
     if (!transactionsBySymbol[transaction.groupKey]) {
@@ -205,17 +223,18 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
 
     // Track position and round-trip trades
     // Start with existing position if we have one for this symbol
-    const existingPosition = existingPositions[groupKey] || existingPositions[symbol];
-    let currentPosition = existingPosition ?
-      (existingPosition.side === 'long' ? existingPosition.quantity : -existingPosition.quantity) : 0;
+    const lookupKeys = positionLookupKeys(symbol, instrumentData);
+    const existingPosition = findExistingPosition(existingPositions, symbol, instrumentData);
+    let currentPosition = normalizePositionQuantity(existingPosition ?
+      (existingPosition.side === 'long' ? Number(existingPosition.quantity) : -existingPosition.quantity) : 0);
     let currentTrade = existingPosition ? {
       symbol: symbol,
       entryTime: existingPosition.entryTime,
       tradeDate: existingPosition.tradeDate,
       side: existingPosition.side,
       executions: existingPosition.executions || [],
-      totalQuantity: existingPosition.quantity,
-      totalFees: existingPosition.commission || 0,
+      totalQuantity: normalizePositionQuantity(existingPosition.quantity),
+      totalFees: Number(existingPosition.commission || 0),
       entryValue: existingPosition.quantity * existingPosition.entryPrice * valueMultiplier,
       exitValue: 0,
       broker: existingPosition.broker || 'papermoney',
@@ -264,7 +283,7 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
         };
 
         // First, check if this execution exists in ANY existing trade (complete or open)
-        const existsGlobally = isExecutionDuplicate(newExecution, symbol, context);
+        const existsGlobally = isExecutionDuplicateMultiKey(newExecution, lookupKeys, context);
 
         // Then check if it exists in the current trade being built
         // For fresh imports, we trust each CSV row is a unique execution
@@ -298,20 +317,20 @@ async function parsePaperMoneyTransactions(records, existingPositions = {}, cont
 
       // Update position and values (only for non-duplicate transactions)
       if (transaction.action === 'buy') {
-        currentPosition += qty;
+        currentPosition = addQuantity(currentPosition, qty);
 
         if (currentTrade && currentTrade.side === 'long') {
           currentTrade.entryValue += qty * transaction.price * valueMultiplier;
-          currentTrade.totalQuantity += qty;
+          currentTrade.totalQuantity = addQuantity(currentTrade.totalQuantity, qty);
         } else if (currentTrade && currentTrade.side === 'short') {
           currentTrade.exitValue += qty * transaction.price * valueMultiplier;
         }
       } else if (transaction.action === 'sell') {
-        currentPosition -= qty;
+        currentPosition = addQuantity(currentPosition, -qty);
 
         if (currentTrade && currentTrade.side === 'short') {
           currentTrade.entryValue += qty * transaction.price * valueMultiplier;
-          currentTrade.totalQuantity += qty;
+          currentTrade.totalQuantity = addQuantity(currentTrade.totalQuantity, qty);
         } else if (currentTrade && currentTrade.side === 'long') {
           currentTrade.exitValue += qty * transaction.price * valueMultiplier;
         }

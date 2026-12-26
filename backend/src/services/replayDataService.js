@@ -26,7 +26,7 @@ const {
   getFuturesTickSize,
   extractUnderlyingFromFuturesSymbol
 } = require('../utils/futuresUtils');
-const { multiplierFor, isBuyAction, isSellAction, normalizeAction } = require('./pnlEngine');
+const { multiplierFor } = require('./pnlEngine');
 
 const NY_TZ = 'America/New_York';
 const INTERVAL = '1min';
@@ -87,105 +87,7 @@ function zonedEpochSeconds(year, month, day, hour, minute, second, timeZone) {
   return Math.floor((guess - tzOffsetMs(guess, timeZone)) / 1000);
 }
 
-function toEpochSeconds(value) {
-  if (value === null || value === undefined) return null;
-  if (value instanceof Date) return Math.floor(value.getTime() / 1000);
-  if (typeof value === 'number') return Math.floor(value > 1e12 ? value / 1000 : value);
-  const str = String(value).trim();
-  if (!str) return null;
-  // Executions were normalized to UTC (migration 134) but many stored strings
-  // carry no offset suffix; Node would parse those as server-local, so pin
-  // offsetless strings to UTC explicitly.
-  const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/.test(str);
-  const isoish = str.replace(' ', 'T');
-  const ms = Date.parse(hasOffset ? isoish : `${isoish}Z`);
-  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
-}
-
-function parseExecutions(raw) {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-
-function asNumber(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-/**
- * Normalize a trade's executions to chronological signed fills:
- *   { time (epoch s UTC), price, quantity (positive), action ('buy'|'sell') }
- *
- * Handles the two stored execution shapes (raw broker fills with
- * action/datetime, and grouped round-trip records carrying entry/exit pairs)
- * and falls back to synthesizing entry/exit fills from the trade record.
- */
-function normalizeFills(trade) {
-  const executions = parseExecutions(trade.executions);
-  const side = trade.side === 'short' ? 'short' : 'long';
-  const fills = [];
-
-  const grouped = executions.length > 0 && executions.every((e) =>
-    e && (e.entry_price !== undefined || e.entryPrice !== undefined)
-  );
-
-  if (grouped) {
-    for (const exec of executions) {
-      const quantity = Math.abs(asNumber(exec.quantity) ?? 0);
-      if (!quantity) continue;
-      const entryTime = toEpochSeconds(exec.entry_time ?? exec.entryTime);
-      const entryPrice = asNumber(exec.entry_price ?? exec.entryPrice);
-      if (entryTime && entryPrice !== null) {
-        fills.push({ time: entryTime, price: entryPrice, quantity, action: side === 'short' ? 'sell' : 'buy' });
-      }
-      const exitTime = toEpochSeconds(exec.exit_time ?? exec.exitTime);
-      const exitPrice = asNumber(exec.exit_price ?? exec.exitPrice);
-      if (exitTime && exitPrice !== null) {
-        fills.push({ time: exitTime, price: exitPrice, quantity, action: side === 'short' ? 'buy' : 'sell' });
-      }
-    }
-  } else {
-    for (const exec of executions) {
-      const quantity = Math.abs(asNumber(exec.quantity) ?? 0);
-      const price = asNumber(exec.price);
-      const time = toEpochSeconds(exec.datetime ?? exec.time);
-      if (!quantity || price === null || !time) continue;
-      const action = normalizeAction(exec.action || exec.side || '');
-      if (isBuyAction(action)) {
-        fills.push({ time, price, quantity, action: 'buy' });
-      } else if (isSellAction(action)) {
-        fills.push({ time, price, quantity, action: 'sell' });
-      }
-    }
-  }
-
-  if (fills.length === 0) {
-    const quantity = Math.abs(asNumber(trade.quantity) ?? 0);
-    const entryTime = toEpochSeconds(trade.entry_time || trade.trade_date);
-    const entryPrice = asNumber(trade.entry_price);
-    if (quantity && entryTime && entryPrice !== null) {
-      fills.push({ time: entryTime, price: entryPrice, quantity, action: side === 'short' ? 'sell' : 'buy' });
-    }
-    const exitTime = toEpochSeconds(trade.exit_time);
-    const exitPrice = asNumber(trade.exit_price);
-    if (quantity && exitTime && exitPrice !== null) {
-      fills.push({ time: exitTime, price: exitPrice, quantity, action: side === 'short' ? 'buy' : 'sell' });
-    }
-  }
-
-  fills.sort((a, b) => a.time - b.time);
-  return fills;
-}
+const { normalizeFills, toEpochSeconds, asNumber } = require('../utils/tradeFills');
 
 /**
  * Compute the extended-hours session window (04:00-20:00 ET) for a calendar
@@ -457,13 +359,22 @@ async function loadBarsWithCache(cacheSymbol, session, fetchFn, sourceName) {
 /**
  * Load 1-min bars for an equity session from the configured stock provider.
  */
+// Share the cache lookup, provider call and cache write while the first
+// request is in flight. Usage limits and provider failures are user-specific.
+const loadingSessions = new Map();
+
 function loadSessionBars(symbol, session, userId) {
-  return loadBarsWithCache(
+  const key = JSON.stringify([userId, symbol, session.date, session.fromTs, session.toTs]);
+  const existing = loadingSessions.get(key);
+  if (existing) return existing;
+  const pending = loadBarsWithCache(
     symbol,
     session,
     () => fetchIntradayBars(symbol, session.fromTs, session.toTs, userId),
     marketData.providerName
-  );
+  ).finally(() => loadingSessions.delete(key));
+  loadingSessions.set(key, pending);
+  return pending;
 }
 
 /**
@@ -623,7 +534,7 @@ async function getTradeReplayData(trade, userId) {
   }
 
   const session = isFutures ? futuresSessionWindowForEntry(entryTs) : sessionWindowForEntry(entryTs);
-  const fills = normalizeFills(trade);
+  let fills = normalizeFills(trade);
 
   let candles = [];
   let resolution = INTERVAL;
@@ -678,8 +589,16 @@ async function getTradeReplayData(trade, userId) {
   // provider mirror and later splits self-correct against the fills.
   // Futures are exempt: this is stock-split logic, and continuous-contract
   // basis differences must never trigger an integer rescale.
-  const priceScale = isFutures ? 1 : resolvePriceScale(candles, fills);
-  candles = applyPriceScale(candles, priceScale);
+  const aligned = instrumentType === 'stock'
+    ? await require('../utils/stockPriceBasis').align(trade, candles) : null;
+  const priceScale = aligned?.fills ? aligned.scale : isFutures ? 1 : resolvePriceScale(candles, fills);
+  if (aligned?.fills) {
+    candles = aligned.bars;
+    fills = aligned.fills;
+    trade = aligned.trade;
+  } else {
+    candles = applyPriceScale(candles, priceScale);
+  }
 
   const pointValue = asNumber(trade.point_value) ?? (isFutures ? getFuturesPointValue(futuresRoot) : null);
   const multiplier = multiplierFor(instrumentType, trade.contract_size, pointValue);
@@ -738,6 +657,78 @@ async function getTradeReplayData(trade, userId) {
  * @param {string} sessionDate - YYYY-MM-DD calendar date (exchange time)
  * @param {string} userId
  */
+// Warmup: the previous session's bars give indicators (SMA 200, higher
+// timeframes) history before the backtest day opens. Best effort only.
+const WARMUP_MAX_ATTEMPTS = 2;
+const WARMUP_TIMEOUT_MS = 8000;
+
+function previousWeekday(year, month, day) {
+  let date = new Date(Date.UTC(year, month - 1, day) - 24 * 60 * 60 * 1000);
+  while (date.getUTCDay() === 0 || date.getUTCDay() === 6) {
+    date = new Date(date.getTime() - 24 * 60 * 60 * 1000);
+  }
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Load the most recent prior session's 1-min bars as non-tradable chart
+ * history for a backtest. Never throws; returns null when nothing is
+ * available.
+ *
+ * - Stocks: global cache first, then one provider fetch made WITHOUT the
+ *   user id, so it is not metered against the user's per-user candle quota
+ *   (and the backtest quota only counts the session itself). The result is
+ *   cached globally like any closed session. Up to two prior weekdays are
+ *   tried so a market holiday does not leave the chart without history.
+ * - Futures: cache only. Databento bills per request, so warmup never
+ *   triggers a new purchase; it appears once the prior day was loaded.
+ */
+async function loadWarmupBars(symbol, sessionParts, sessionFromTs, isFutures) {
+  let parts = sessionParts;
+  for (let attempt = 0; attempt < WARMUP_MAX_ATTEMPTS; attempt += 1) {
+    parts = previousWeekday(parts.year, parts.month, parts.day);
+    const window = isFutures
+      ? futuresSessionWindowForDate(parts.year, parts.month, parts.day)
+      : sessionWindowForDate(parts.year, parts.month, parts.day);
+    try {
+      let candles;
+      if (isFutures) {
+        const cacheSymbol = databento.getContinuousSymbol(symbol);
+        const coverage = await getCoverage(cacheSymbol, window.date);
+        candles = coverage ? await getCachedBars(cacheSymbol, window.fromTs, window.toTs) : [];
+      } else {
+        const loaded = await withTimeout(
+          loadBarsWithCache(
+            symbol,
+            window,
+            () => fetchIntradayBars(symbol, window.fromTs, window.toTs, null),
+            marketData.providerName
+          ),
+          WARMUP_TIMEOUT_MS
+        );
+        candles = loaded.candles;
+      }
+      const prior = (candles || []).filter((bar) => bar.time < sessionFromTs);
+      if (prior.length > 0) {
+        return { date: window.date, candles: prior };
+      }
+    } catch (error) {
+      console.warn(`[BACKTEST] Warmup bars unavailable for ${symbol} ${window.date}: ${error.message}`);
+      // A failing provider will fail again for the day before; stop here
+      if (!isFutures) return null;
+    }
+  }
+  return null;
+}
+
 async function getBacktestSessionData(symbol, sessionDate, userId, options = {}) {
   const instrument = options.instrument === 'future' ? 'future' : 'stock';
   const isFutures = instrument === 'future';
@@ -810,6 +801,12 @@ async function getBacktestSessionData(symbol, sessionDate, userId, options = {})
     throw error;
   }
 
+  // Loaded after the session itself so a bad symbol/day never spends a
+  // provider call on history nobody will see
+  const warmup = options.includeWarmup === false
+    ? null
+    : await loadWarmupBars(symbol, { year, month, day }, session.fromTs, isFutures);
+
   return {
     symbol,
     instrument_type: instrument,
@@ -825,7 +822,11 @@ async function getBacktestSessionData(symbol, sessionDate, userId, options = {})
       timezone: NY_TZ,
       display_offset_seconds: Math.floor(tzOffsetMs(session.fromTs * 1000, NY_TZ) / 1000)
     },
-    candles: loaded.candles
+    candles: loaded.candles,
+    // Prior-session bars for chart context and indicator history only:
+    // never tradable (fills are validated against the session window)
+    warmup_candles: warmup ? warmup.candles : [],
+    warmup_session_date: warmup ? warmup.date : null
   };
 }
 
@@ -869,5 +870,6 @@ module.exports = {
   futuresSessionWindowForDate,
   toEpochSeconds,
   aggregateBars,
-  futuresRootForTrade
+  futuresRootForTrade,
+  previousWeekday
 };

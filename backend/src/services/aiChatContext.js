@@ -1,6 +1,8 @@
 const db = require('../config/database');
+const { remaining_quantity } = require('./pnlEngine');
 const TradeQueries = require('./tradeQueries');
 const finnhub = require('../utils/finnhubClient');
+const { profitFactorText } = require('../utils/profitFactor');
 const { fxUsd } = require('../utils/tradeFx');
 const AICurrency = require('./aiCurrency');
 const AITraderContext = require('./aiTraderContext');
@@ -367,31 +369,8 @@ class AIChatContext {
     return result.rows;
   }
 
-  // Remaining open quantity from executions, as the open-positions API does
-  // (trade.controller calculateRemainingOpenQuantity): a partly exited row's
-  // quantity is the original size.
   static openQuantity(position) {
-    const fills = this.parseExecutions(position.executions);
-    const side = String(position.side || '').toLowerCase();
-    if (fills.length) {
-      let entered = 0;
-      let exited = 0;
-      fills.forEach(fill => {
-        const action = String(fill.action || fill.side || '').toLowerCase();
-        const quantity = Number(fill.quantity || 0);
-        if (!quantity) return;
-        if (side === 'long') {
-          if (action === 'buy') entered += quantity;
-          if (action === 'sell') exited += quantity;
-        } else if (side === 'short') {
-          if (action === 'sell' || action === 'short') entered += quantity;
-          if (action === 'buy' || action === 'cover') exited += quantity;
-        }
-      });
-      const remaining = Math.max(0, entered - exited);
-      if (remaining > 0) return remaining;
-    }
-    return this.toNumber(position.quantity);
+    return remaining_quantity({ ...position, executions: this.parseExecutions(position.executions) });
   }
 
   static QUOTE_INSTRUMENTS = new Set(['stock', 'etf', 'crypto']);
@@ -1552,7 +1531,7 @@ class AIChatContext {
   static formatStats(label, stats, currency) {
     if (!stats) return `${label}: unavailable`;
     const money = value => currency.format(value);
-    return `${label}: ${stats.total_trades} trades, P&L ${money(stats.total_pnl)}, win rate ${this.percent(stats.win_rate)}, profit factor ${this.toNumber(stats.profit_factor)?.toFixed(2) ?? 'N/A'}, avg win ${money(stats.avg_win)}, avg loss ${money(stats.avg_loss)}, best ${money(stats.best_trade)}, worst ${money(stats.worst_trade)}, max drawdown ${money(stats.max_drawdown)}`;
+    return `${label}: ${stats.total_trades} trades, P&L ${money(stats.total_pnl)}, win rate ${this.percent(stats.win_rate)}, profit factor ${profitFactorText(stats.profit_factor)}, avg win ${money(stats.avg_win)}, avg loss ${money(stats.avg_loss)}, best ${money(stats.best_trade)}, worst ${money(stats.worst_trade)}, max drawdown ${money(stats.max_drawdown)}`;
   }
 
   static WEEKDAY_NAMES = { 1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun' };
@@ -1642,7 +1621,7 @@ class AIChatContext {
     const lines = [currency.promptNote(), ''];
 
     // The shared trader dossier (declared + observed profile, tendencies,
-    // personality, Edge Report, playbooks, risk limits, watchlists, holdings)
+    // Edge Report, playbooks, risk limits, watchlists, holdings)
     // replaces the old settings-only profile block. The plain profile is the
     // fallback for callers that built context without a dossier.
     const dossierText = context.dossier ? AITraderContext.format(context.dossier, { currency }) : '';

@@ -4,7 +4,7 @@ const userController = require('../controllers/user.controller');
 const { authenticate, requireAdmin } = require('../middleware/auth');
 const upload = require('../middleware/upload');
 const Joi = require('joi');
-const { validate } = require('../middleware/validation');
+const { validate, schemas } = require('../middleware/validation');
 const { createRateLimiter } = require('../utils/rateLimit');
 
 const deleteAccountLimiter = createRateLimiter({
@@ -65,6 +65,9 @@ router.get('/profile', authenticate, userController.getProfile);
 router.put('/profile', authenticate, userController.updateProfile);
 router.post('/onboarding-completed', authenticate, userController.markOnboardingCompleted);
 router.post('/onboarding-step', authenticate, userController.setOnboardingStep);
+router.post('/desktop-link', authenticate, createRateLimiter({
+  windowMs: 900000, max: 3, keyGenerator: req => String(req.user.id)
+}), userController.sendDesktopLink);
 router.get('/onboarding-status', authenticate, userController.getOnboardingStatus);
 router.post('/feature-tours/:tourId', authenticate, userController.setFeatureTourStatus);
 router.delete('/feature-tours/:tourId', authenticate, userController.resetFeatureTour);
@@ -133,7 +136,7 @@ router.get('/avatar/:filename', userController.getAvatar);
  *       200:
  *         description: Password changed successfully
  */
-router.put('/password', authenticate, userController.changePassword);
+router.put('/password', authenticate, validate(schemas.changePassword), userController.changePassword);
 
 /**
  * @swagger

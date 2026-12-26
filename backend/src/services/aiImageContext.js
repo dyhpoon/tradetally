@@ -3,6 +3,7 @@ const path = require('path');
 const sharp = require('sharp');
 const db = require('../config/database');
 const imageStorage = require('../utils/imageStorage');
+const AIProvider = require('../utils/aiProvider');
 
 const MAX_IMAGES = 5;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -49,7 +50,7 @@ async function loadImageContext(user_id, trade_id, provider, included_images = n
   const attachments = result.rows;
   const metadata = { included_images: [], skipped_images: [], included_count: 0, skipped_count: 0 };
   const images = [];
-  const supported = ['gemini', 'openai', 'claude'].includes(provider);
+  const supported = AIProvider.IMAGE_CAPABLE_PROVIDERS.includes(provider);
   const selected = included_images === null ? attachments : included_images.map(reference => {
     return attachments.find(attachment => attachment.id === reference.attachment_id) || { ...reference, unavailable: true };
   });

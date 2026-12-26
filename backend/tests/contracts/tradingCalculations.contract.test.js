@@ -109,7 +109,10 @@ describe('trading calculation contract fixtures', () => {
         }]
       })
       .mockResolvedValueOnce(emptyDbRows())
-      .mockResolvedValueOnce(emptyDbRows())
+      .mockResolvedValueOnce({ rows: [{
+        exit_time: '2026-01-01T12:00:00Z', pnl: expected.total_pnl,
+        commission: expected.total_commissions, fees: expected.total_fees
+      }] })
       .mockResolvedValueOnce(emptyDbRows())
       .mockResolvedValueOnce(emptyDbRows())
       .mockResolvedValueOnce(emptyDbRows())
@@ -175,4 +178,27 @@ describe('trading calculation contract fixtures', () => {
     expectClose(riskAmount, fixture.expected_risk_amount);
     expectClose(rValue, fixture.expected_r_value);
   });
+});
+
+test.each(contracts.open_futures_multipliers)('open futures multiplier for $symbol with $point_value', ({ symbol, point_value, expected }) => {
+  const { computeUnrealized } = require('../../src/services/openPositionPricing');
+  const { groupTradesIntoPositions } = require('../../src/utils/openPositionGrouping');
+  const trade = { symbol, instrument_type: 'future', point_value, quantity: 2, side: 'long', entry_price: 100 };
+  const position = Object.values(groupTradesIntoPositions([trade]))[0];
+  expect(position.pointValue).toBe(expected);
+  expect(position.avgPrice).toBe(100);
+  expect(position.totalCost).toBe(expected == null ? null : expected * 200);
+  expect(computeUnrealized(trade, 101).unrealizedPnl).toBe(expected == null ? null : expected * 2);
+});
+
+test('options with unspecified contract size use the same standard multiplier across the model and engine', () => {
+  expect(Trade.calculatePnL(2, 0, 1, 'short', 1, 0, 'option')).toBe(199);
+});
+
+test.each(contracts.profit_repair_cases)('profit repair: $id', ({ plan, trade, expected }) => {
+  const values = require('../../src/utils/profitRepair')[plan](trade, 'UTC');
+  for (const [field, value] of Object.entries(expected)) {
+    if (value === null) expect(values[field]).toBeNull();
+    else expect(values[field]).toBeCloseTo(value);
+  }
 });

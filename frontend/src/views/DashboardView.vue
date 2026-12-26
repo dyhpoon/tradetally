@@ -1,7 +1,20 @@
 <template>
   <div class="content-wrapper py-8">
+    <!-- Date range has its own header control, so the bar adds it as a lead
+         chip and the advanced filters skip dates -->
+    <StickyFilterBar
+      :filters="stickyBarFilters"
+      :anchor="dashboardHeaderRef"
+      :extra-chips="stickyBarRangeChips"
+      :include-dates="false"
+      v-model:overlay-open="showFiltersModal"
+      overlay
+    >
+      <TradeFilters :auto-apply-on-mount="false" :hide-time-period="true" @filter="handleAdvancedFilter" />
+    </StickyFilterBar>
+
     <!-- Header with Filters -->
-    <div class="mb-8">
+    <div ref="dashboardHeaderRef" class="mb-8">
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 class="heading-page">Dashboard</h1>
@@ -71,45 +84,24 @@
 
           <!-- Custom Date Range Inputs -->
           <div v-if="filters.timeRange === 'custom'" class="flex gap-2">
-            <input
-              type="date"
+            <BaseDatePicker
               v-model="filters.startDate"
               @change="applyFilters"
-              @keydown.enter="applyFilters"
-              class="input input-sm"
-              placeholder="Start Date"
-            />
-            <input
-              type="date"
+              placeholder="Start Date" size="sm" />
+            <BaseDatePicker
               v-model="filters.endDate"
               @change="applyFilters"
-              @keydown.enter="applyFilters"
-              class="input input-sm"
-              placeholder="End Date"
-            />
+              placeholder="End Date" size="sm" />
           </div>
 
-          <!-- Advanced filters (tags, strategies, brokers, etc.) — opens the
-               shared TradeFilters panel in a modal. Subtle icon-only button to
-               match the rest of the header; shows the active filter count when
-               anything beyond the time range is set. -->
-          <button
-            @click="showFiltersModal = true"
-            class="relative h-10 px-3 inline-flex items-center justify-center gap-1.5 rounded-md border bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors text-sm font-medium"
-            type="button"
+          <FilterButton
+            :open="showFiltersModal"
+            :count="activeAdvancedFilterCount"
+            icon-on-mobile
             :title="activeAdvancedFilterCount > 0 ? `${activeAdvancedFilterCount} filter${activeAdvancedFilterCount === 1 ? '' : 's'} active` : 'More filters'"
             aria-label="More filters"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-            </svg>
-            <span class="hidden sm:inline">Filters</span>
-            <span
-              v-if="activeAdvancedFilterCount > 0"
-              class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 inline-flex items-center justify-center rounded-full bg-primary-700 text-white text-xs font-semibold ring-2 ring-white dark:ring-gray-900"
-              aria-hidden="true"
-            >{{ activeAdvancedFilterCount }}</span>
-          </button>
+            @click="showFiltersModal = true"
+          />
 
           <button
             data-tour="session-wrap-up"
@@ -151,20 +143,44 @@
       </div>
     </div>
 
-    <!-- Year Wrapped Banner -->
-    <YearWrappedBanner />
-
-    <!-- Guided onboarding: step 1 of tour -->
-    <OnboardingCard
-      v-if="authStore.onboardingStep === 0 || authStore.onboardingStep === 1"
-      :step="1"
-      :total-steps="5"
-      :next-step="2"
-      title="Welcome to TradeTally"
-      description="We've loaded sample trades so you can see your dashboard in action. Let's take a quick tour of the key features."
-      cta-label="Next: Import Trades"
-      cta-route="import"
+    <!-- At most one promotional or guidance banner shows at a time; see
+         activePrompt and utils/dashboardPrompts.js for the priority order.
+         Review setup waits for closed sessions and a free prompt slot. It
+         stays mounted while hidden so it never refetches and reflows. -->
+    <PracticeReview
+      v-if="onboardingStatus?.has_imported && !isDemoAccount"
+      :key="authStore.user?.id"
+      :first="onboardingStatus.is_new"
+      :user-id="authStore.user?.id"
+      :hidden="onboardingBusy || initialLoading"
+      :suppress-setup="activePrompt !== 'review-focus'"
+      @setup-prompt="practiceSetupPrompt = $event"
     />
+    <YearWrappedBanner v-if="activePrompt === 'year-wrapped'" />
+
+    <OnboardingCard
+      v-if="activePrompt === 'resume-tour'"
+      :step="authStore.onboardingStep"
+      :total-steps="5"
+      title="Continue your tour"
+      :description="resumeStep.description"
+      :cta-label="resumeStep.label"
+      :cta-route="resumeStep.route"
+    />
+
+    <!-- First real-trade review can resume after the import step. -->
+    <OnboardingCard
+      v-if="activePrompt === 'first-analytics'"
+      :next-step="3"
+      :step="2"
+      :total-steps="5"
+      title="Your trading results"
+      description="All time · Your trades only"
+      cta-label="Next: Trading Journal"
+      cta-route="diary"
+    >
+      <FirstAnalyticsGuide :summary="firstAnalyticsData?.summary" :r-mode="dashboardRMode" @highlight="firstAnalyticsTarget = $event" />
+    </OnboardingCard>
 
     <!-- Sample data banner: shown whenever sample trades remain, not gated on
          finishing the tour, so users who imported before completing the tour can
@@ -181,12 +197,17 @@
             <p class="mt-0.5 text-sm text-yellow-700 dark:text-yellow-300">The example stock trades (AAPL, NVDA, TSLA and others) are not yours. Remove them so your stats show only your own trades.</p>
           </div>
           <div v-else>
+            <p v-if="activating" class="text-xs font-medium mb-1">Step 2 of 5</p>
             <p class="text-sm font-medium text-yellow-900 dark:text-yellow-100">You're exploring with sample data.</p>
-            <p class="mt-0.5 text-sm text-yellow-700 dark:text-yellow-300">Import your own trades or remove the sample data when you're ready.</p>
+            <p class="mt-0.5 text-sm text-yellow-700 dark:text-yellow-300">{{ activating ? 'Check the sample P&L and win rate below, then open your journal.' : 'Import your own trades or remove the samples when ready.' }}</p>
           </div>
-          <div class="flex items-center gap-2 flex-shrink-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <template v-if="activating && !showFirstAnalyticsGuide">
+              <button class="btn-primary btn-sm" @click="continueWithSamples">Next: Trading Journal</button>
+              <button class="btn-ghost btn-sm" @click="authStore.skipOnboarding()">Skip tour</button>
+            </template>
             <RouterLink
-              v-if="!onboardingStatus?.has_imported"
+              v-if="!activating && !onboardingStatus?.has_imported"
               :to="{ name: 'import' }"
               class="btn-primary text-sm"
             >
@@ -205,9 +226,9 @@
       </div>
     </div>
 
-    <!-- First-value onboarding banner: new users who have not imported yet (hidden while guided onboarding card is shown) -->
+    <!-- Step one stays actionable until a trade or sample exists. -->
     <div
-      v-if="!initialLoading && !authStore.showOnboardingModal && onboardingStatus?.is_new && !onboardingStatus?.has_activated && !onboardingBannerDismissed"
+      v-if="activePrompt === 'activation'"
       class="card bg-primary-50 dark:bg-primary-900/20 border-primary-200 dark:border-primary-800 mb-6"
     >
       <div class="card-body">
@@ -218,6 +239,7 @@
             </svg>
           </div>
           <div class="flex-1 min-w-0">
+            <p v-if="activating" class="text-xs font-medium mb-1">Step 1 of 5</p>
             <h3 class="heading-sub text-primary-900 dark:text-primary-100">Get started with TradeTally</h3>
             <p class="mt-1 text-sm text-primary-700 dark:text-primary-300">
               Import your first trades to see your P&L, win rate, and analytics here.
@@ -229,6 +251,11 @@
               >
                 Import your first trades
               </RouterLink>
+              <button v-if="onboardingStatus?.desktop_link_available && !isDemoAccount" type="button"
+                class="btn-secondary btn-sm md:hidden" :disabled="sendingLink" @click="sendDesktopLink">
+                Email me a desktop import link
+              </button>
+              <span class="md:hidden" role="status">{{ desktopMessage }}</span>
               <RouterLink
                 :to="{ name: 'broker-sync' }"
                 class="inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-md border border-primary-600 text-primary-700 dark:text-primary-300 dark:border-primary-500 hover:bg-primary-50 dark:hover:bg-primary-900/30"
@@ -248,9 +275,9 @@
               <button
                 type="button"
                 class="inline-flex items-center px-3 py-1.5 text-sm text-primary-700 dark:text-primary-400 hover:underline"
-                @click="onboardingBannerDismissed = true"
+                @click="dismissActivation"
               >
-                Dismiss
+                {{ activating ? 'Skip tour' : 'Dismiss' }}
               </button>
             </div>
             <p v-if="sampleDataError" class="mt-2 text-xs text-red-600 dark:text-red-400" role="alert">
@@ -261,7 +288,7 @@
             type="button"
             class="btn-icon p-1"
             aria-label="Dismiss"
-            @click="onboardingBannerDismissed = true"
+            @click="dismissActivation"
           >
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
@@ -276,7 +303,7 @@
 
     <!-- Trial countdown: show when on active trial -->
     <div
-      v-if="!initialLoading && billingAvailable && subscription?.trial?.active && !trialBannerDismissed"
+      v-if="activePrompt === 'trial'"
       class="card bg-primary-50 dark:bg-primary-900/20 border-primary-200 dark:border-primary-800 mb-6"
     >
       <div class="card-body">
@@ -313,7 +340,7 @@
 
     <!-- Post-trial expiry: show when trial ended and user is on free tier -->
     <div
-      v-if="!initialLoading && billingAvailable && showPostTrialBanner && !postTrialBannerDismissed"
+      v-if="activePrompt === 'post-trial'"
       class="card bg-gray-50 dark:bg-gray-800/80 border-gray-200 dark:border-gray-700 mb-6"
     >
       <div class="card-body">
@@ -432,7 +459,7 @@
         <template #item="{ element }">
           <div
             class="relative"
-            :class="{ 'opacity-50': isCustomizing && !element.visible, 'hidden': getSectionDefinition(element.id)?.location === 'rail' || (!element.visible && !isCustomizing) }"
+            :class="{ 'opacity-50': isCustomizing && !element.visible, 'hidden': getSectionDefinition(element.id)?.location === 'rail' || (!element.visible && !isCustomizing && !(element.id === 'hero-metrics' && firstAnalyticsTarget)) }"
           >
             <!-- Customize-mode header: drag handle, title, visibility toggle -->
             <div
@@ -483,10 +510,10 @@
             >
               Replaced by {{ legacyReplacementHint(element.id) }} — enable only if you want both.
             </div>
-            <template v-if="element.visible">
+            <template v-if="element.visible || (element.id === 'hero-metrics' && firstAnalyticsTarget)">
             <!-- Hero Metrics Ribbon -->
             <template v-if="element.id === 'hero-metrics'">
-              <HeroMetricsRibbon :analytics="analytics" :range-label="heroRangeLabel" :r-mode="dashboardRMode" @update:r-mode="setDashboardRMode" />
+              <HeroMetricsRibbon :analytics="firstAnalyticsTarget ? firstAnalyticsData || emptyTourAnalytics : analytics" :range-label="firstAnalyticsTarget ? 'All time · Your trades' : heroRangeLabel" :spotlight="firstAnalyticsTarget" :r-mode="dashboardRMode" @update:r-mode="setDashboardRMode" />
             </template>
 
             <!-- AI Insight of the Day -->
@@ -496,12 +523,13 @@
                   <h3 class="heading-card">AI Insight</h3>
                   <ProUpgradePrompt
                     variant="compact"
+                    feature="ai_analysis"
                     description="Get a daily AI insight on your trading patterns with TradeTally Pro."
                   />
                 </div>
               </div>
               <AiInsightCard
-                v-else-if="isProUser"
+                v-else-if="isProUser && !onboardingBusy"
                 :insights="aiInsights"
                 :loading="aiInsightLoading"
                 :error="aiInsightError"
@@ -548,8 +576,8 @@
             <template v-if="element.id === 'momentum-and-risk'">
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <StreakMomentumCard
+                  :streaks="analytics?.streaks || null"
                   :daily-pn-l="analytics?.dailyPnL || []"
-                  :recent-trade-pnls="analytics?.recentTradePnls || []"
                 />
                 <BehavioralAlertsCard
                   :summary="behavioralSummary"
@@ -748,6 +776,11 @@
                   v-if="position_bars[getOpenPositionKey(position)]"
                   v-bind="bar_props(position)"
                 />
+                <div v-else-if="position_bar_loading(position)" class="space-y-1.5" aria-busy="true" data-testid="position-range-loading">
+                  <span class="sr-only">Loading 52-week range</span>
+                  <div class="skeleton h-2 w-full rounded-full"></div>
+                  <div class="skeleton h-2.5 w-24 rounded"></div>
+                </div>
                 <span v-else class="text-xs text-gray-500 dark:text-gray-400">{{ position_bar_empty_text(position) }}</span>
               </div>
 
@@ -969,6 +1002,11 @@
                         v-if="position_bars[getOpenPositionKey(position)]"
                         v-bind="bar_props(position)"
                       />
+                      <div v-else-if="position_bar_loading(position)" class="space-y-1.5" aria-busy="true" data-testid="position-range-loading">
+                        <span class="sr-only">Loading 52-week range</span>
+                        <div class="skeleton h-2 w-full rounded-full"></div>
+                        <div class="skeleton h-2.5 w-24 rounded"></div>
+                      </div>
                       <span v-else class="text-xs text-gray-500 dark:text-gray-400">{{ position_bar_empty_text(position) }}</span>
                     </td>
                     <td class="text-right px-3 py-2">
@@ -1095,22 +1133,6 @@
               </div>
             </template>
 
-            <!-- Upcoming Earnings Section (Pro Only) -->
-            <template v-if="element.id === 'upcoming-earnings'">
-              <UpcomingEarningsSection
-                v-if="openTradeSymbols.length > 0 && isProUser"
-                :symbols="openTradeSymbols"
-              />
-            </template>
-
-            <!-- Trade News Section (Pro Only) -->
-            <template v-if="element.id === 'trade-news'">
-              <TradeNewsSection
-                v-if="openTradeSymbols.length > 0 && isProUser"
-                :symbols="openTradeSymbols"
-              />
-            </template>
-
             <!-- Key Metrics Cards -->
             <template v-if="element.id === 'key-metrics'">
               <!-- Skeleton while analytics loads -->
@@ -1176,8 +1198,8 @@
                     </dt>
                     <dd class="mt-1 stat-value whitespace-nowrap" :class="[
                       profitFactorClass(analytics.summary.profitFactor)
-                    ]">
-                      {{ formatNumber(analytics.summary.profitFactor) }}
+                    ]" :title="profitFactorTitle(analytics.summary.profitFactor)">
+                      {{ formatProfitFactor(analytics.summary.profitFactor) }}
                     </dd>
                     <div class="mt-2 text-xs text-gray-500 dark:text-gray-400">
                       {{ analytics.summary.profitFactor >= 1 ? 'Profitable' : 'Unprofitable' }}
@@ -1566,19 +1588,13 @@
       </draggable>
         </div>
 
-        <!-- Right rail: News + Upcoming Earnings. Pro-gated and only shown
-             when the user has open positions to query. Sticky to the top of
-             the viewport on desktop with its own internal scroll so it stays
-             visible while the main dashboard scrolls. On mobile it collapses
-             to a regular block below the main column. Visibility is wired to
-             the `news-rail` section in the dashboardLayout so the user can
-             hide it from Customize. -->
+        <!-- Pro sidebar stacks below the dashboard on small screens. -->
         <aside
           v-if="showNewsRail"
           class="lg:w-80 xl:w-96 shrink-0"
         >
           <div
-            class="space-y-6 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto lg:pr-1"
+            class="space-y-6 lg:sticky lg:top-16 lg:max-h-[calc(100vh-5rem)] lg:overflow-y-auto lg:pr-1"
           >
             <!-- Customize header on the rail — only visible in customize mode.
                  No drag handle (the rail isn't reorderable), just a title and
@@ -1628,63 +1644,28 @@
       </div>
     </div>
 
-    <!-- Advanced filters modal -->
-    <div
-      v-if="showFiltersModal"
-      class="fixed inset-0 z-50 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="dashboard-filters-modal-title"
-    >
-      <div class="flex min-h-full items-start justify-center p-4 sm:p-6">
-        <div
-          class="modal-backdrop"
-          @click="showFiltersModal = false"
-        ></div>
-        <div class="modal-panel w-full max-w-5xl">
-          <div class="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-700">
-            <h3 id="dashboard-filters-modal-title" class="modal-title">Filter dashboard</h3>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                @click="showFiltersModal = false"
-                class="btn-icon p-1"
-                aria-label="Close filters"
-              >
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-          </div>
-          <div class="px-6 py-5">
-            <!-- :auto-apply-on-mount="false" prevents the mount-time emit
-                 from immediately closing the modal we just opened.
-                 No max-h/overflow here — would clip TradeFilters' absolutely
-                 positioned dropdowns. Outer modal (`overflow-y-auto`) scrolls. -->
-            <TradeFilters :auto-apply-on-mount="false" :hide-time-period="true" @filter="handleAdvancedFilter" />
-          </div>
-        </div>
-      </div>
-    </div>
-
     <SessionWrapUpModal v-if="showSessionWrapUp" v-model="showSessionWrapUp" @saved="journalRefreshKey += 1" />
   </div>
 </template>
 
 <script setup>
+import BaseDatePicker from '@/components/common/BaseDatePicker.vue'
 import { winRateClass, profitFactorClass, pnlClass } from '@/utils/metricTone'
 import { tradePriceFractionDigits } from '@/composables/useTradePriceFormatter'
 import { resolveDatePreset, monthPresetOptions } from '@/utils/datePresets'
-import { ref, onMounted, nextTick, watch, computed, onUnmounted, defineAsyncComponent } from 'vue'
+import { inject, ref, onMounted, nextTick, watch, computed, onUnmounted, defineAsyncComponent } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useProAccess } from '@/composables/useProAccess'
 import { isProTradeFilterKey } from '@/utils/proTradeFilters'
+import { formatDateRange } from '@/utils/filterSummary'
+import FilterButton from '@/components/common/FilterButton.vue'
+import StickyFilterBar from '@/components/common/StickyFilterBar.vue'
 import ProUpgradePrompt from '@/components/ProUpgradePrompt.vue'
 import { useRouter } from 'vue-router'
 import { format } from 'date-fns'
 import { formatTradeDate, formatLocalDate } from '@/utils/date'
 import api from '@/services/api'
+import { useNotification } from '@/composables/useNotification'
 // Above-the-fold sections stay statically imported so they render on the
 // first paint without a chunk-fetch waterfall.
 import TodaysJournalEntry from '@/components/diary/TodaysJournalEntry.vue'
@@ -1694,8 +1675,10 @@ import AiInsightCard from '@/components/dashboard/AiInsightCard.vue'
 import MdiIcon from '@/components/MdiIcon.vue'
 import { mdiCheckCircle } from '@mdi/js'
 import { getRefreshInterval, shouldRefreshPrices, getMarketStatus } from '@/utils/marketHours'
+import PracticeReview from '@/components/dashboard/PracticeReview.vue'
 import YearWrappedBanner from '@/components/yearWrapped/YearWrappedBanner.vue'
 import OnboardingCard from '@/components/onboarding/OnboardingCard.vue'
+import FirstAnalyticsGuide from '@/components/onboarding/FirstAnalyticsGuide.vue'
 import StockLogo from '@/components/common/StockLogo.vue'
 // Below-the-fold dashboard sections and modal-only panels are lazy-loaded so
 // their code (and deps like the news/earnings and chart helpers) drops out of
@@ -1728,7 +1711,7 @@ import { useGlobalAccountFilter } from '@/composables/useGlobalAccountFilter'
 import { useVisibilityPolling } from '@/composables/useVisibilityPolling'
 import { useUserTimezone } from '@/composables/useUserTimezone'
 import { useCurrencyFormatter } from '@/composables/useCurrencyFormatter'
-import { formatDecimal } from '@/utils/formatters'
+import { formatDecimal, formatProfitFactor, profitFactorTitle } from '@/utils/formatters'
 import {
   normalizeTradeFiltersForSharedState,
   loadTradeFiltersFromStorage
@@ -1743,7 +1726,15 @@ import {
 } from '@/utils/positionTotals'
 import { daily_position_pnl } from '@/utils/dailyPositionPnl'
 import { plan_bar, range_bar } from '@/utils/positionRangeBars'
+import { rangeSymbols, sortOpenPositions } from '@/utils/openPositionsOrder'
+import {
+  pickDashboardPrompt,
+  readDashboardStatusSnapshot,
+  writeDashboardStatusSnapshot
+} from '@/utils/dashboardPrompts'
 import draggable from 'vuedraggable'
+
+const { showError } = useNotification()
 
 const authStore = useAuthStore()
 const { isProUser, showProLock } = useProAccess()
@@ -1786,9 +1777,13 @@ const openTrades = ref([])
 // the full openTrades array, not the displayed slice).
 const OPEN_TRADES_PREVIEW_COUNT = 5
 const showAllOpenTrades = ref(false)
+// Ordered by cost basis, which quotes never change, so rows do not jump when
+// the quoted response (sorted by unrealized P&L on the server) replaces the
+// fast one. Sorting happens before the preview slice.
+const sortedOpenTrades = computed(() => sortOpenPositions(openTrades.value, getOpenPositionKey))
 const displayedOpenTrades = computed(() => {
-  if (showAllOpenTrades.value) return openTrades.value
-  return openTrades.value.slice(0, OPEN_TRADES_PREVIEW_COUNT)
+  if (showAllOpenTrades.value) return sortedOpenTrades.value
+  return sortedOpenTrades.value.slice(0, OPEN_TRADES_PREVIEW_COUNT)
 })
 const hasMoreOpenTrades = computed(
   () => openTrades.value.length > OPEN_TRADES_PREVIEW_COUNT
@@ -1916,28 +1911,51 @@ function set_open_positions_view(value) {
 }
 
 // 52-week ranges are fetched only while the range view is showing, and only
-// for symbols not already loaded; the backend caches them for a day.
+// for symbols not already loaded or in flight; the backend caches them for a
+// day. Every requested symbol is recorded (null when there is no data), so
+// the row can tell "loading" from "no data".
+const RANGE_REQUEST_LIMIT = 50
+const ranges_in_flight = ref([])
 async function load_position_ranges() {
   if (open_positions_view.value !== 'range') return
-  const symbols = [...new Set(
-    openTrades.value
-      .filter(position => (position.instrumentType ?? position.instrument_type) !== 'option')
-      .map(position => position.symbol)
-      .filter(symbol => symbol && !(symbol in position_ranges.value))
-  )]
+  const symbols = rangeSymbols(openTrades.value)
+    .filter(symbol => !(symbol in position_ranges.value) && !ranges_in_flight.value.includes(symbol))
   if (symbols.length === 0) return
+  ranges_in_flight.value = [...ranges_in_flight.value, ...symbols]
+  const loaded = {}
   try {
-    const response = await api.get('/trades/open-positions-ranges', { params: { symbols: symbols.join(',') } })
-    position_ranges.value = { ...position_ranges.value, ...(response.data?.ranges || {}) }
-  } catch (error) {
-    console.warn('[DASHBOARD] Failed to load 52-week ranges:', error.message)
+    for (let i = 0; i < symbols.length; i += RANGE_REQUEST_LIMIT) {
+      const batch = symbols.slice(i, i + RANGE_REQUEST_LIMIT)
+      try {
+        const response = await api.get('/trades/open-positions-ranges', { params: { symbols: batch.join(',') } })
+        const ranges = response.data?.ranges || {}
+        for (const symbol of batch) loaded[symbol] = ranges[symbol] ?? ranges[symbol.toUpperCase()] ?? null
+      } catch (error) {
+        console.warn('[DASHBOARD] Failed to load 52-week ranges:', error.message)
+        for (const symbol of batch) loaded[symbol] = null
+      }
+    }
+  } finally {
+    position_ranges.value = { ...position_ranges.value, ...loaded }
+    ranges_in_flight.value = ranges_in_flight.value.filter(symbol => !symbols.includes(symbol))
   }
 }
 
+// Keyed on the sorted symbol set, so a reordered refresh of the same
+// positions does not trigger a second request.
 watch(
-  () => [open_positions_view.value, openTrades.value.map(position => position.symbol).join(',')],
+  () => [open_positions_view.value, rangeSymbols(openTrades.value).join(',')],
   () => load_position_ranges()
 )
+
+// Show a placeholder, not "No 52-week data", until the range (and the quote
+// it is drawn against) has had a chance to arrive.
+function position_bar_loading(position) {
+  if ((position.instrumentType ?? position.instrument_type) === 'option') return false
+  if (open_positions_view.value !== 'range') return false
+  if (position.currentPrice === null && quotesLoading.value) return true
+  return !(position.symbol in position_ranges.value)
+}
 
 // One bar per position, keyed like the rows, so the template does not
 // recompute the geometry for every cell that reads it.
@@ -2068,6 +2086,26 @@ const timeRangeOptions = [
   { value: 'custom', label: 'Custom Range' }
 ]
 
+// Sticky filter bar: the advanced spec minus the keys the header owns
+// (dates, accounts); the bar adds the global account itself
+const dashboardHeaderRef = ref(null)
+const stickyBarFilters = computed(() => {
+  const spec = {}
+  for (const [k, v] of Object.entries(appliedFilters.value || {})) {
+    if (ADVANCED_FILTER_IGNORE_KEYS.has(k)) continue
+    spec[k] = v
+  }
+  return spec
+})
+const stickyBarRangeChips = computed(() => {
+  const range = filters.value.timeRange
+  if (!range || range === 'all') return []
+  if (range === 'custom') {
+    return [formatDateRange(filters.value.startDate, filters.value.endDate) || 'Custom range']
+  }
+  return [getSelectedTimeRangeText()]
+})
+
 function getSelectedTimeRangeText() {
   const option = timeRangeOptions.find(o => o.value === filters.value.timeRange)
   return option ? option.label : 'All Time'
@@ -2129,9 +2167,7 @@ const sectionDefinitions = [
   { id: 'win-rate-chart', title: 'Daily Win Rate & P/L Ratio Chart', category: 'charts', defaultVisible: false },
   { id: 'performance-tables', title: 'Performance by Symbol & Top Trades', category: 'tables', defaultVisible: false },
   { id: 'additional-stats', title: 'Additional Statistics', category: 'stats', defaultVisible: false },
-  { id: 'recent-trades', title: 'Recent Trades (standalone)', category: 'tables', defaultVisible: false },
-  { id: 'upcoming-earnings', title: 'Upcoming Earnings (standalone)', category: 'content', defaultVisible: false },
-  { id: 'trade-news', title: 'Trade News (standalone)', category: 'content', defaultVisible: false }
+  { id: 'recent-trades', title: 'Recent Trades (standalone)', category: 'tables', defaultVisible: false }
 ]
 
 const defaultDashboardLayout = sectionDefinitions.map(section => ({
@@ -2245,33 +2281,76 @@ async function fetchRecentTrades() {
 // Range label shown in HeroMetricsRibbon
 const heroRangeLabel = computed(() => getSelectedTimeRangeText())
 
-// News + Earnings live in a sticky right rail outside the draggable dashboard
-// flow. Shown when:
-//   1) The user toggled it visible in Customize (default: visible).
-//   2) They're Pro and have at least one open position to query.
-// In customize mode itself we keep rendering the rail wrapper even when
-// "hidden" so the user has a header to re-enable it.
 const newsRailSection = computed(
   () => dashboardLayout.value.find(s => s.id === 'news-rail')
 )
 const newsRailUserVisible = computed(() => newsRailSection.value?.visible !== false)
-const showNewsRail = computed(() => {
-  if (openTradeSymbols.value.length === 0) return false
-  if (!isProUser.value) return false
-  // While customizing, keep the rail mounted so the toggle/header is visible.
-  return newsRailUserVisible.value || isCustomizing.value
-})
+const showNewsRail = computed(() =>
+  isProUser.value && (newsRailUserVisible.value || isCustomizing.value)
+)
 // Customize mode is inline on the dashboard surface: users see a drag
 // handle + visibility toggle on each section, hidden sections render as
 // ghosted placeholders so they can be re-enabled in place.
 const isCustomizing = ref(false)
+const sendingLink = ref(false)
+const desktopMessage = ref('')
+async function sendDesktopLink() {
+  sendingLink.value = true
+  try {
+    const { data } = await api.post('/users/desktop-link')
+    desktopMessage.value = data.already_sent ? 'Check your inbox for the link sent earlier.' : 'Check your inbox for the link.'
+  } catch {
+    desktopMessage.value = 'Could not send the link. Please try later.'
+  } finally {
+    sendingLink.value = false
+  }
+}
+const onboardingBusy = inject('onboardingBusy', computed(() => authStore.showOnboardingModal))
+const resumeStep = computed(() => authStore.showOnboardingModal && ({
+  3: { route: 'diary', label: 'Open journal', description: 'Record a lesson from your last trade.' },
+  4: { route: 'accounts', label: 'Open accounts', description: 'Review your trading accounts and cash flow.' },
+  5: { route: 'calendar', label: 'Open calendar', description: 'See your results by trading day.' }
+})[authStore.onboardingStep])
 const onboardingStatus = ref(null)
+const activationReady = ref(false)
+const activating = computed(() => authStore.showOnboardingModal && authStore.onboardingStep <= 2)
+async function dismissActivation() {
+  onboardingBannerDismissed.value = true
+  if (activating.value) await authStore.skipOnboarding()
+}
+async function continueWithSamples() {
+  await authStore.advanceOnboardingStep(3)
+  router.push({ name: 'diary' })
+}
 const onboardingBannerDismissed = ref(false)
 const hasSampleData = ref(false)
+const showActivation = computed(() => {
+  if (initialLoading.value || !activationReady.value || onboardingBannerDismissed.value) return false
+  if (hasSampleData.value || onboardingStatus.value?.has_imported) return false
+  return activating.value || (!onboardingBusy.value && onboardingStatus.value?.is_new && !onboardingStatus.value.has_activated)
+})
 const removingSampleData = ref(false)
 const loadingSampleData = ref(false)
 const sampleDataError = ref('')
 const isDemoAccount = computed(() => String(authStore.user?.email || '').toLowerCase() === 'demo@example.com')
+const firstAnalyticsTarget = ref(null)
+const firstAnalyticsData = ref(null)
+const emptyTourAnalytics = { summary: {}, dailyPnL: [] }
+const showFirstAnalyticsGuide = computed(() => !isDemoAccount.value && activationReady.value && onboardingStatus.value?.has_imported === true && (
+  authStore.onboardingStep <= 2 && !authStore.user?.onboarding_completed
+))
+watch(showFirstAnalyticsGuide, async (show, _previous, onCleanup) => {
+  firstAnalyticsData.value = null
+  if (!show) return
+  let active = true
+  onCleanup(() => { active = false })
+  try {
+    const { data } = await api.get('/trades/analytics?excludeSample=true')
+    if (active) firstAnalyticsData.value = data?.summary ? data : null
+  } catch {
+    // Leave the guide in its educational state when analytics are unavailable.
+  }
+})
 const billingAvailable = ref(false)
 const subscription = ref(null)
 const trialBannerDismissed = ref(false)
@@ -2283,6 +2362,54 @@ const showPostTrialBanner = computed(() => {
     subscription.value.has_used_trial === true &&
     !subscription.value.subscription
 })
+
+// Status-dependent banners start from the last known answer for this user so
+// they are laid out on first paint; the requests in onMounted revalidate.
+const statusSnapshot = readDashboardStatusSnapshot(authStore.user?.id)
+// Only settled states are seeded: during guided onboarding, before the first
+// activation, or while sample trades exist, the next import changes what
+// shows, so those cards wait for fresh status rather than paint a stale one.
+const onboardingStatusSeeded = !!statusSnapshot && !authStore.showOnboardingModal &&
+  !!statusSnapshot.onboarding && !(statusSnapshot.onboarding.is_new && !statusSnapshot.onboarding.has_activated) &&
+  statusSnapshot.sampleData === false
+const billingStatusSeeded = !!statusSnapshot?.billing
+if (onboardingStatusSeeded) {
+  onboardingStatus.value = statusSnapshot.onboarding ?? null
+  hasSampleData.value = statusSnapshot.sampleData === true
+  activationReady.value = true
+}
+if (billingStatusSeeded) {
+  billingAvailable.value = statusSnapshot.billing.billingAvailable === true
+  subscription.value = statusSnapshot.billing.subscription ?? null
+}
+const wrappedStatusSeeded = yearWrappedStore.seedBannerStatus(authStore.user?.id)
+
+// One promotional/guidance banner at a time (priority in utils/dashboardPrompts.js).
+// Each banner keeps its own eligibility rules; this only picks between them.
+const practiceSetupPrompt = ref(false)
+const activePrompt = computed(() => pickDashboardPrompt([
+  {
+    id: 'trial',
+    kind: 'billing',
+    visible: !initialLoading.value && !onboardingBusy.value && billingAvailable.value &&
+      !!subscription.value?.trial?.active && !trialBannerDismissed.value
+  },
+  {
+    id: 'post-trial',
+    kind: 'billing',
+    visible: !initialLoading.value && !onboardingBusy.value && billingAvailable.value &&
+      showPostTrialBanner.value && !postTrialBannerDismissed.value
+  },
+  { id: 'resume-tour', kind: 'onboarding', visible: !!resumeStep.value },
+  { id: 'first-analytics', kind: 'onboarding', visible: showFirstAnalyticsGuide.value },
+  { id: 'activation', kind: 'onboarding', visible: showActivation.value },
+  { id: 'review-focus', kind: 'review-focus', visible: practiceSetupPrompt.value && !onboardingBusy.value && !initialLoading.value },
+  {
+    id: 'year-wrapped',
+    kind: 'year-wrapped',
+    visible: !onboardingBusy.value && yearWrappedStore.showBanner && !!yearWrappedStore.bannerYear
+  }
+]))
 
 // Get section definition by ID
 function getSectionDefinition(id) {
@@ -2413,11 +2540,6 @@ function legacyReplacementHint(sectionId) {
   return null
 }
 
-// Legacy sections that have moved OUT of the draggable dashboard entirely.
-// News + Earnings now render in a sticky right rail. These sections should
-// always be hidden so users don't see duplicate Pro news/earnings blocks.
-const ALWAYS_HIDE_SECTIONS = ['upcoming-earnings', 'trade-news']
-
 function loadDashboardLayout() {
   if (userSettings.value?.dashboardLayout && Array.isArray(userSettings.value.dashboardLayout)) {
     const savedLayout = userSettings.value.dashboardLayout
@@ -2461,7 +2583,7 @@ function loadDashboardLayout() {
       const def = normalizedById.get(id)
       return !!def && def.visible !== false
     }
-    const legacyToHide = new Set(ALWAYS_HIDE_SECTIONS)
+    const legacyToHide = new Set()
     for (const newId of Object.keys(SECTION_REPLACES)) {
       if (newSectionVisible(newId)) {
         for (const legacyId of SECTION_REPLACES[newId]) {
@@ -2602,9 +2724,11 @@ const totalCurrentValueAccount = computed(() => sumInAccountCurrency(position =>
   position.requires_manual_price ? getOptionPnL(position).currentValue : position.currentValue
 )))
 
-const totalUnrealizedPnLAccount = computed(() => sumInAccountCurrency(position => (
-  position.requires_manual_price ? getOptionPnL(position).unrealizedPnL : position.unrealizedPnL
-)))
+function positionUnrealizedPnL(position) {
+  return position.requires_manual_price ? getOptionPnL(position).unrealizedPnL : position.unrealizedPnL
+}
+
+const totalUnrealizedPnLAccount = computed(() => sumInAccountCurrency(positionUnrealizedPnL))
 
 const totalOpenCostLabel = computed(() => (
   totalOpenCostAccount.value === null
@@ -2627,8 +2751,11 @@ const totalUnrealizedPnLLabel = computed(() => (
 const totalUnrealizedPnLPercent = computed(() => {
   // Both sides are normalised to the account currency, so this ratio is
   // meaningful even for a book held across several currencies.
+  // Positions without a quote add nothing to the P&L, so their cost stays out too.
   const pnl = totalUnrealizedPnLAccount.value
-  const cost = totalOpenCostAccount.value
+  const cost = sumInAccountCurrency(position => (
+    positionUnrealizedPnL(position) == null ? 0 : position.totalCost || 0
+  ))
   if (pnl === null || !cost) return 0
   return (pnl / cost) * 100
 })
@@ -2857,6 +2984,7 @@ async function fetchOnboardingStatus() {
     if (uid) {
       dashboardStatusCache.onboarding = response.data
       dashboardStatusCache.onboardingAt = Date.now()
+      writeDashboardStatusSnapshot(uid, { onboarding: response.data ?? null })
     }
   } catch (err) {
     console.warn('[Dashboard] Could not fetch onboarding status:', err?.message)
@@ -2875,6 +3003,7 @@ async function checkSampleData() {
     if (uid) {
       dashboardStatusCache.sampleData = response.data.has_sample_data
       dashboardStatusCache.sampleDataAt = Date.now()
+      writeDashboardStatusSnapshot(uid, { sampleData: response.data.has_sample_data === true })
     }
   } catch (err) {
     console.warn('[Dashboard] Could not check sample data:', err?.message)
@@ -2890,6 +3019,7 @@ async function loadSampleData() {
     hasSampleData.value = true
     dashboardStatusCache.sampleData = true
     dashboardStatusCache.sampleDataAt = Date.now()
+    writeDashboardStatusSnapshot(authStore.user?.id, { sampleData: true })
     fetchAnalytics()
     fetchOpenTrades()
     fetchRecentTrades()
@@ -2909,6 +3039,7 @@ async function removeSampleData() {
     hasSampleData.value = false
     dashboardStatusCache.sampleData = false
     dashboardStatusCache.sampleDataAt = Date.now()
+    writeDashboardStatusSnapshot(authStore.user?.id, { sampleData: false })
     // Refresh dashboard data
     fetchAnalytics()
     fetchOpenTrades()
@@ -2916,6 +3047,17 @@ async function removeSampleData() {
     console.error('[Dashboard] Failed to remove sample data:', err)
   } finally {
     removingSampleData.value = false
+  }
+}
+
+// Only what the trial banners read is remembered on the device.
+function bannerSubscriptionFields(sub) {
+  if (!sub) return null
+  return {
+    tier: sub.tier ?? null,
+    has_used_trial: sub.has_used_trial === true,
+    subscription: sub.subscription ? true : null,
+    trial: sub.trial ? { active: !!sub.trial.active, days_remaining: sub.trial.days_remaining ?? null } : null
   }
 }
 
@@ -2930,9 +3072,11 @@ async function fetchBillingAndSubscription() {
     const statusRes = await api.get('/billing/status')
     billingAvailable.value = statusRes.data?.data?.billing_available === true
     if (!billingAvailable.value) {
+      subscription.value = null
       if (uid) {
         dashboardStatusCache.billing = { billingAvailable: false, subscription: null }
         dashboardStatusCache.billingAt = Date.now()
+        writeDashboardStatusSnapshot(uid, { billing: dashboardStatusCache.billing })
       }
       return
     }
@@ -2941,6 +3085,7 @@ async function fetchBillingAndSubscription() {
     if (uid) {
       dashboardStatusCache.billing = { billingAvailable: true, subscription: subscription.value }
       dashboardStatusCache.billingAt = Date.now()
+      writeDashboardStatusSnapshot(uid, { billing: { billingAvailable: true, subscription: bannerSubscriptionFields(subscription.value) } })
     }
   } catch (err) {
     if (err.response?.status !== 400 && err.response?.data?.error !== 'billing_unavailable') {
@@ -3084,33 +3229,47 @@ function cleanupManualOptionPrices() {
   if (cleaned) saveManualOptionPrices()
 }
 
-async function fetchOpenTrades(options = {}) {
-  const { fastFirst = true } = options
+function applyOpenPositions(data, positions) {
+  openPositionsAccountCurrency.value = data.account_currency ?? data.accountCurrency ?? openPositionsAccountCurrency.value
+  openTrades.value = positions
+  cacheOpenPositions(positions)
+  migrateManualOptionPriceKeys()
+  cleanupManualOptionPrices()
+}
+
+async function fetchOpenTrades({ fastFirst = true, backgroundQuotes = false } = {}) {
   const requestId = ++openPositionsRequestId
   quotesLoading.value = true
   let fastRequestSucceeded = false
 
-  try {
-    if (fastFirst) {
-      try {
-        const fastResponse = await fetchOpenPositionsRequest({ skipQuotes: true })
-        if (requestId !== openPositionsRequestId) return
-        if (!is_dashboard_positions(fastResponse.data?.positions)) {
-          throw new Error('Invalid dashboard positions response')
-        }
-
-        const fastPositions = preserveExistingQuoteData(fastResponse.data.positions || [])
-        openPositionsAccountCurrency.value = fastResponse.data.account_currency ?? fastResponse.data.accountCurrency ?? openPositionsAccountCurrency.value
-        openTrades.value = fastPositions
-        cacheOpenPositions(openTrades.value)
-        migrateManualOptionPriceKeys()
-        cleanupManualOptionPrices()
-        fastRequestSucceeded = true
-      } catch (fastError) {
-        console.error('Failed to fetch open positions fast path:', fastError)
+  if (fastFirst) {
+    try {
+      const { data } = await fetchOpenPositionsRequest({ skipQuotes: true })
+      if (requestId !== openPositionsRequestId) return
+      if (!is_dashboard_positions(data?.positions)) {
+        throw new Error('Invalid dashboard positions response')
       }
-    }
 
+      applyOpenPositions(data, preserveExistingQuoteData(data.positions))
+      if (data.positions.length === 0) {
+        quotesLoading.value = false
+        return
+      }
+      fastRequestSucceeded = true
+    } catch (error) {
+      if (requestId !== openPositionsRequestId) return
+      console.error('Failed to fetch open positions fast path:', error)
+    }
+  }
+
+  // On first paint the positions are enough. If the fast request failed,
+  // the quote request is the only source of positions, so still wait for it.
+  const quotes = refreshPositionQuotes(requestId, fastRequestSucceeded)
+  if (!backgroundQuotes || !fastRequestSucceeded) await quotes
+}
+
+async function refreshPositionQuotes(requestId, fastRequestSucceeded) {
+  try {
     const response = await fetchOpenPositionsRequest({ skipQuotes: false })
     if (requestId !== openPositionsRequestId) return
     if (!is_dashboard_positions(response.data?.positions)) {
@@ -3121,11 +3280,7 @@ async function fetchOpenTrades(options = {}) {
       console.warn('Real-time quotes not available:', response.data.error)
     }
 
-    openPositionsAccountCurrency.value = response.data.account_currency ?? response.data.accountCurrency ?? openPositionsAccountCurrency.value
-    openTrades.value = response.data.positions || []
-    cacheOpenPositions(openTrades.value)
-    migrateManualOptionPriceKeys()
-    cleanupManualOptionPrices()
+    applyOpenPositions(response.data, response.data.positions)
   } catch (error) {
     console.error('Failed to fetch open trades:', error)
     // Keep existing positions on refresh failure - don't wipe what we have
@@ -3185,7 +3340,7 @@ function navigateToTrade(tradeId) {
   console.log('navigateToTrade called with:', tradeId)
   if (!tradeId) {
     console.error('Trade ID is missing! Cannot navigate.')
-    alert('This trade cannot be opened - ID is missing. The backend needs to be updated.')
+    showError('Trade unavailable', 'This trade cannot be opened because its ID is missing.')
     return
   }
   router.push({
@@ -3477,11 +3632,13 @@ async function fetchExpiredOptionsCount() {
       try {
         const closeResponse = await api.post('/trades/expired-options/auto-close', { dryRun: false })
         console.log('[Dashboard] Auto-close response:', closeResponse.data)
+        // Options that finished in the money stay open for the user to complete.
+        if (!closeResponse.data.closedCount) return
 
         // Show success notification
         showSuccessModal(
           'Expired Options Auto-Closed',
-          `Automatically closed ${closeResponse.data.closedCount} expired option${closeResponse.data.closedCount !== 1 ? 's' : ''}. These have been marked as "auto-closed" with full loss calculated.`
+          `Automatically closed ${closeResponse.data.closedCount} expired option${closeResponse.data.closedCount !== 1 ? 's' : ''}. They finished out of the money and were closed at $0.`
         )
 
         // Refresh dashboard data
@@ -3583,13 +3740,25 @@ onMounted(async () => {
 
   // Launch settings, analytics, and open positions in parallel instead of
   // gating everything behind a sequential GET /settings waterfall.
+  const onboardingRequest = Promise.allSettled([fetchOnboardingStatus(), checkSampleData()]).then(() => {
+    activationReady.value = true
+  })
+  // Banner status (billing, Year Wrapped) loads alongside the core data so a
+  // banner is never inserted above the stats after they have painted.
+  const billingRequest = fetchBillingAndSubscription()
+  const wrappedRequest = yearWrappedStore.checkBannerStatus()
   const settingsRequest = fetchUserSettings()
   const analyticsRequest = fetchAnalytics()
-  const openTradesRequest = fetchOpenTrades()
+  const openTradesRequest = fetchOpenTrades({ backgroundQuotes: true })
 
   const initialDataRequests = []
   if (!hasCachedAnalytics) initialDataRequests.push(analyticsRequest)
   if (!hasCachedPositions) initialDataRequests.push(openTradesRequest)
+  // Without a remembered status (first visit on this device), hold the
+  // loader until banner eligibility is known instead of shifting the page.
+  if (!onboardingStatusSeeded) initialDataRequests.push(onboardingRequest)
+  if (!billingStatusSeeded) initialDataRequests.push(billingRequest)
+  if (!wrappedStatusSeeded) initialDataRequests.push(wrappedRequest)
 
   if (initialDataRequests.length > 0) {
     // Wait for uncached core data (and settings if not already seeded from authStore)
@@ -3610,18 +3779,6 @@ onMounted(async () => {
   fetchAiInsight()
   fetchBehavioralSummary()
   fetchRecentTrades()
-
-  // Check Year Wrapped banner status (non-blocking)
-  yearWrappedStore.checkBannerStatus()
-
-  // Onboarding status for first-value banner (non-blocking)
-  fetchOnboardingStatus()
-
-  // Check for sample data (non-blocking)
-  checkSampleData()
-
-  // Billing/subscription for trial countdown and post-trial banner (non-blocking)
-  fetchBillingAndSubscription()
 
   // Set initial refresh timestamp
   lastRefresh.value = new Date()

@@ -16,21 +16,29 @@
  *    new one, and renaming re-shows a tour to everyone who dismissed it.
  * 3. Each step needs a title and body, plus either:
  *      route:        a router location ({ name: 'dashboard' } or '/metrics'), or
- *      resolveRoute: async ({ api }) => location | null, for pages that need
- *                    data (e.g. "open the user's latest trade"). Return null
- *                    when there is nothing to open; the step then shows
- *                    without a spotlight and uses `fallbackBody` if given.
+ *      resolveRoute: async ({ api, tradesStore }) => location | null, for pages
+ *                    that need data (e.g. "open the user's latest trade").
+ *                    Return null when there is nothing to open; the step then
+ *                    shows without a spotlight and uses `fallbackBody` if given.
  *    and optionally:
  *      target:       the data-tour value to spotlight. If it never appears
  *                    (hidden card, empty account, phone layout) the step shows
  *                    unanchored after a short wait instead of blocking.
+ *      targetRequiresInteraction:
+ *                    true when the target only becomes visible after a user
+ *                    action (opening a modal, expanding advanced filters,
+ *                    scrolling down). Avoids a blocking wait on entry while
+ *                    still spotlighting the target live if the user reveals it.
  *      audience:     'all' (default) | 'pro' | 'free'
  * 4. Run `npx vitest run src/constants/featureTours.test.js`; it checks ids,
  *    dates and that every target exists somewhere in src/.
  *
  * WHO SEES A TOUR
- * - Every signed-in user, new or existing, who has not completed or dismissed
- *   it. New signups get it just like everyone else.
+ * - Signed-in users who have not completed or dismissed it and whose account
+ *   existed before the tour's releasedAt day. Anyone who signed up on or after
+ *   that day already got the current product, so it is not news to them.
+ * - Not during an account's first NEW_ACCOUNT_TOUR_GRACE_DAYS days, so new
+ *   traders finish getting started first.
  * - Not the shared demo account (demo@example.com).
  * - Not while the onboarding tour (steps 3-5) is in progress; it waits until
  *   that tour is finished or skipped.
@@ -41,6 +49,16 @@
  * TESTING
  * - Add `?tour=<id>` to any app URL to clear your own record and replay a tour.
  */
+
+async function resolveLatestTradeRoute({ api, tradesStore }) {
+  const cachedTrade = Array.isArray(tradesStore?.trades) ? tradesStore.trades[0] : null
+  if (cachedTrade?.id) {
+    return { name: 'trade-detail', params: { id: cachedTrade.id } }
+  }
+  const response = await api.get('/trades', { params: { limit: 1 } })
+  const trade = response?.data?.trades?.[0]
+  return trade?.id ? { name: 'trade-detail', params: { id: trade.id } } : null
+}
 
 export const FEATURE_TOURS = [
   {
@@ -66,26 +84,23 @@ export const FEATURE_TOURS = [
       },
       {
         id: 'what-if-simulator',
-        route: { name: 'metrics' },
+        route: { name: 'behavioral-analytics', query: { tab: 'simulator' } },
         target: 'what-if-simulator',
-        title: 'What-If Mistake Simulator',
-        body: 'Test rules like a daily loss limit, a max number of trades per day or a time cutoff, or skip trades with your own mistake tags, and compare your equity curve with and without them.',
-        fallbackBody: 'On the Overview tab of this page, the What-If Mistake Simulator lets you test rules like a daily loss limit or a time cutoff against your own trades. Turn it on from the layout settings if you have hidden it.'
+        audience: 'pro',
+        title: 'What-If Simulator',
+        body: 'Replay your closed trades with rules like a daily loss lockout, a max number of trades per day, an entry cutoff time or skipping one of your tags, and compare your equity curve with and without them.',
+        fallbackBody: 'On the Behavioral page, the What-If Simulator tab replays your closed trades with rules like a daily loss lockout or an entry cutoff time. It needs at least 5 closed trades in the selected period.'
       },
       {
         id: 'csv-ai-mapping',
         route: { name: 'import' },
         target: 'import-dropzone',
         title: 'Smarter CSV imports',
-        body: "If TradeTally doesn't recognize your broker's CSV, AI can now suggest how its columns map. You review the suggestion and confirm before anything is imported. After each import you also get a first diagnosis of your biggest leak or strongest edge."
+        body: "If TradeTally doesn't recognize your broker's CSV, AI can now suggest how its columns map. You review the suggestion and confirm before anything is imported. After each import you also get a first look at what cost you or made you the most."
       },
       {
         id: 'real-time-replay',
-        resolveRoute: async ({ api }) => {
-          const response = await api.get('/trades', { params: { limit: 1 } })
-          const trade = response?.data?.trades?.[0]
-          return trade?.id ? { name: 'trade-detail', params: { id: trade.id } } : null
-        },
+        resolveRoute: resolveLatestTradeRoute,
         target: 'trade-replay',
         title: 'Replay trades in real time',
         body: 'Press Replay on any trade. At 1x the chart now plays at real market speed, so one second on screen is one second of the session, with your fills marked as they happen.',
@@ -134,6 +149,93 @@ export const FEATURE_TOURS = [
         fallbackBody: 'Broker Sync now connects ProjectX (TopstepX), TradeLocker, tastytrade, Coinbase, Kraken and Hyperliquid. Look for them in the list of brokers you can add.'
       }
     ]
+  },
+  {
+    id: '2026-12-release-2-18-0',
+    releasedAt: '2026-12-11',
+    title: 'New in TradeTally 2.18',
+    summary: 'Explore risk simulations, enhanced backtest charts, DCA reminders, playbook review filters and vision-capable AI providers.',
+    steps: [
+      {
+        id: 'monte-carlo-risk',
+        route: { name: 'metrics' },
+        target: 'monte-carlo-risk',
+        audience: 'pro',
+        title: 'See the range of outcomes for your edge',
+        body: 'Monte Carlo reshuffles your closed trades to project equity ranges and estimate risk of ruin. Adjust position size to see how it changes drawdown risk. The simulation uses your current trade and account filters.',
+        fallbackBody: 'On the analytics Overview tab, open Monte Carlo & Risk of Ruin. If you have hidden the card, enable it in layout settings. Choose a date range with closed trades to run a simulation.'
+      },
+      {
+        id: 'prop-challenge-simulator',
+        route: { name: 'prop-firm' },
+        target: 'prop-challenge-simulator',
+        audience: 'pro',
+        title: 'Test a challenge before paying for it',
+        body: "Enter an evaluation's profit target and loss limits, or copy a saved rule profile. Hypothetical Challenge tests those rules against your trading history and simulated sequences of daily results.",
+        fallbackBody: 'Open Hypothetical Challenge below your rule profiles to test evaluation rules against your own trading days. You can enter rules without first creating a profile.'
+      },
+      {
+        id: 'backtest-chart-tools',
+        route: { name: 'backtest' },
+        target: 'backtest-chart-tools',
+        title: 'Study and annotate your backtests',
+        body: 'Start or reopen a session to change chart timeframes, add indicator studies and draw on the chart. Chart settings and drawings are saved with the session.',
+        fallbackBody: 'In Backtest Sandbox, start or reopen a session to use chart timeframes, indicator studies and drawing tools. Your chart state is saved with the session.'
+      },
+      {
+        id: 'dca-reminder',
+        route: { name: 'analysis', query: { tab: 'holdings' } },
+        target: 'dca-reminder',
+        audience: 'pro',
+        title: 'Keep recurring investments on schedule',
+        body: 'Set a weekly, biweekly or monthly contribution reminder, with an optional amount and symbols. Mark it completed after logging your purchase. Upcoming dates can also appear in your calendar subscription from Integrations.',
+        fallbackBody: 'On Investments, open the Holdings tab and find DCA Reminder. Set a schedule and, in Integrations, enable DCA investment reminders for your calendar feed.'
+      },
+      {
+        id: 'playbook-review-filter',
+        route: { name: 'trades' },
+        target: 'playbook-review-filter',
+        targetRequiresInteraction: true,
+        title: 'Find trades that still need a review',
+        body: 'Use Playbook Review in the advanced filters to separate unreviewed trades from completed reviews. You can also add the review-status column to your trade list.',
+        fallbackBody: 'Open the trade filters and expand advanced filters to find Playbook Review. Filter for unreviewed trades, or add the review-status column from the column settings.'
+      },
+      {
+        id: 'sticky-trade-filters',
+        route: { name: 'trades' },
+        target: 'sticky-trade-filters',
+        targetRequiresInteraction: true,
+        title: 'Keep filters within reach',
+        body: 'As you scroll past the main filters, a compact filter bar keeps your active selections and filter controls within reach. You can also collapse cards on supported dashboard, analytics and integration sections.',
+        fallbackBody: 'Scroll below the main trade filters to see the compact filter bar. Collapse controls on supported dashboard, analytics and integration cards let you keep frequently used sections in view.'
+      },
+      {
+        id: 'screenshot-trade-analysis',
+        resolveRoute: resolveLatestTradeRoute,
+        target: 'screenshot-trade-analysis',
+        audience: 'pro',
+        title: 'Analyze screenshots with your chosen AI provider',
+        body: 'Attach screenshots to a trade and choose Analyze Trade. Vision-capable Ollama, LM Studio, Local and Custom providers now support screenshot analysis alongside Gemini, OpenAI and Claude. Choose a model that accepts image input.',
+        fallbackBody: 'Open a trade, attach screenshots and choose Analyze Trade. Vision-capable Ollama, LM Studio, Local and Custom providers now support images. Configure your provider in Settings under AI & Integrations.'
+      }
+    ]
+  },
+  {
+    id: '2026-12-simulator-ai-summary',
+    releasedAt: '2026-12-19',
+    title: 'Pattern checks and an AI summary',
+    summary: 'The What-If Simulator now checks each pattern against chance before stating it, and AI can explain the ones that pass.',
+    steps: [
+      {
+        id: 'simulator-ai-summary',
+        route: { name: 'behavioral-analytics', query: { tab: 'simulator' } },
+        target: 'simulator-patterns',
+        audience: 'pro',
+        title: 'AI summaries for trade patterns',
+        body: 'Open “Patterns in your actual trades” to see which patterns passed the evidence check. When available, “Summarize with AI” explains them and suggests what to test.',
+        fallbackBody: 'Select at least five closed trades to see “Patterns in your actual trades” in the What-If Simulator. When available, “Summarize with AI” explains patterns that passed the evidence check.'
+      }
+    ]
   }
 ]
 
@@ -157,6 +259,21 @@ export function stepsForUser(tour, { isPro = false } = {}) {
     if (audience === 'free') return !isPro
     return true
   })
+}
+
+export const NEW_ACCOUNT_TOUR_GRACE_DAYS = 3
+
+/**
+ * Whether a release announcement is news to an account created at
+ * `createdAt`. An unknown creation date counts as an older account.
+ */
+export function isTourForAccount(tour, createdAt, now = new Date()) {
+  if (!tour) return false
+  if (!createdAt) return true
+  const created = new Date(createdAt)
+  if (Number.isNaN(created.getTime())) return true
+  if (tour.releasedAt && localDateKey(created) >= tour.releasedAt) return false
+  return now.getTime() - created.getTime() >= NEW_ACCOUNT_TOUR_GRACE_DAYS * 86400000
 }
 
 /** Whether a tour is live on a given day (released and not past showUntil). */

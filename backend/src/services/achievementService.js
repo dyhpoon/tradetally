@@ -1,3 +1,4 @@
+const { realTradeSql } = require('../utils/sampleDataSql');
 const db = require('../config/database');
 const { fxUsd } = require('../utils/tradeFx');
 const NotificationService = require('./notificationService');
@@ -78,8 +79,20 @@ const TRADES_SNAPSHOT_QUERY = `
   ) tm
   LEFT JOIN symbol_categories sc
     ON sc.symbol = UPPER(COALESCE(NULLIF(t.underlying_symbol, ''), t.symbol))
-  WHERE t.user_id = $1
+  WHERE ${realTradeSql('t')} AND t.user_id = $1
   ORDER BY t.exit_time DESC NULLS LAST, t.entry_time DESC
+`;
+
+// Days with an entry, on the same calendar as entry_date above.
+const TRADING_DAYS_QUERY = `
+  SELECT DISTINCT
+    (CASE WHEN (t.entry_time AT TIME ZONE 'UTC')::time <> '00:00:00'
+          THEN t.entry_time AT TIME ZONE COALESCE(NULLIF(u.timezone, ''), 'UTC')
+          ELSE t.entry_time AT TIME ZONE 'UTC' END)::date::text AS entry_date,
+    (CURRENT_TIMESTAMP AT TIME ZONE COALESCE(NULLIF(u.timezone, ''), 'UTC'))::date::text AS today_local
+  FROM trades t
+  JOIN users u ON u.id = t.user_id
+  WHERE ${realTradeSql('t')} AND t.user_id = $1 AND t.entry_time IS NOT NULL
 `;
 
 const REVIEWS_SNAPSHOT_QUERY = `
@@ -87,13 +100,12 @@ const REVIEWS_SNAPSHOT_QUERY = `
     r.followed_plan,
     COALESCE(r.adherence_score, 0)::float8 AS adherence_score,
     EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - r.reviewed_at))::float8 AS reviewed_age_seconds,
-    EXISTS (
-      SELECT 1 FROM trades t
-      WHERE t.id = r.trade_id AND t.user_id = r.user_id AND t.exit_time IS NOT NULL
-    ) AS trade_closed
+    t.exit_time IS NOT NULL AS trade_closed
   FROM trade_playbook_reviews r
+  LEFT JOIN trades t ON t.id = r.trade_id AND t.user_id = r.user_id
   WHERE r.user_id = $1
     AND r.review_type = 'adherence'
+    AND ${realTradeSql('t')}
 `;
 
 const MISC_SNAPSHOT_QUERY = `
@@ -246,7 +258,7 @@ class AchievementService {
       AND EXISTS (
         SELECT 1 FROM trades t
         LEFT JOIN user_gamification_stats s ON s.user_id = t.user_id
-        WHERE t.user_id = $1::uuid
+        WHERE ${realTradeSql('t')} AND t.user_id = $1::uuid
           AND (s.revenge_analysis_at IS NULL
                OR GREATEST(t.created_at, t.updated_at) > s.revenge_analysis_at)
       )
@@ -366,6 +378,14 @@ class AchievementService {
       const snapshot = stats || await AchievementService.getUserAchievementStats(userId);
 
       switch (criteria.type) {
+      case 'practice': {
+        if (!snapshot.practice) {
+          const practice = require('./practiceRewards');
+          snapshot.practice = practice.activity(await practice.readActivity(userId)).metrics;
+        }
+        const value = snapshot.practice[criteria.metric] || 0;
+        return value >= achievement.max_progress ? { metadata: { value } } : null;
+      }
       case 'no_revenge_trades':
         return AchievementService.evaluateNoRevengeTrades(snapshot, criteria.days);
 
@@ -923,59 +943,10 @@ class AchievementService {
   // Calculate and update current trading streak
   static async updateTradingStreak(userId) {
     try {
-      const streakQuery = `
-        WITH trading_days AS (
-          SELECT DISTINCT DATE(entry_time AT TIME ZONE 'UTC') as trade_date
-          FROM trades
-          WHERE user_id = $1
-          ORDER BY trade_date DESC
-        ),
-        dated_trades AS (
-          SELECT
-            trade_date,
-            ROW_NUMBER() OVER (ORDER BY trade_date DESC) as row_num,
-            trade_date + INTERVAL '1 day' * ROW_NUMBER() OVER (ORDER BY trade_date DESC) as expected_date
-          FROM trading_days
-        ),
-        current_streak AS (
-          SELECT COUNT(*) as streak_days
-          FROM dated_trades
-          WHERE trade_date = CURRENT_DATE - INTERVAL '1 day' * (row_num - 1)
-          AND trade_date <= CURRENT_DATE
-        ),
-        longest_streak AS (
-          SELECT
-            trade_date,
-            LAG(trade_date) OVER (ORDER BY trade_date) as prev_date,
-            CASE
-              WHEN LAG(trade_date) OVER (ORDER BY trade_date) = trade_date - INTERVAL '1 day'
-              THEN 0
-              ELSE 1
-            END as is_break
-          FROM trading_days
-        ),
-        streak_groups AS (
-          SELECT
-            trade_date,
-            SUM(is_break) OVER (ORDER BY trade_date ROWS UNBOUNDED PRECEDING) as group_id
-          FROM longest_streak
-        ),
-        streak_lengths AS (
-          SELECT
-            group_id,
-            COUNT(*) as streak_length,
-            MIN(trade_date) as streak_start,
-            MAX(trade_date) as streak_end
-          FROM streak_groups
-          GROUP BY group_id
-        )
-        SELECT
-          COALESCE((SELECT streak_days FROM current_streak), 0) as current_streak_days,
-          COALESCE((SELECT MAX(streak_length) FROM streak_lengths), 0) as longest_streak_days
-      `;
-
-      const result = await db.query(streakQuery, [userId]);
-      const { current_streak_days, longest_streak_days } = result.rows[0];
+      const { rows } = await db.query(TRADING_DAYS_QUERY, [userId]);
+      const days = rows.map(row => row.entry_date).filter(Boolean);
+      const longest_streak_days = AchievementService.longestTradingStreak(days);
+      const current_streak_days = AchievementService.currentTradingStreak(days, rows[0]?.today_local);
 
       // Update user gamification stats
       await db.query(`
@@ -1113,6 +1084,76 @@ class AchievementService {
     return false;
   }
 
+  static _unlockStatsCache = null;
+  static _unlockStatsInflight = null;
+  static UNLOCK_STATS_TTL_MS = 5 * 60 * 1000;
+
+  static clearUnlockStatsCache() {
+    AchievementService._unlockStatsCache = null;
+    AchievementService._unlockStatsInflight = null;
+  }
+
+  // Platform-wide unlock percentages are coarse aggregates; cache for 5 minutes
+  // so opening Achievements doesn't rescan the entire user_achievements table.
+  static async getUnlockStats() {
+    const now = Date.now();
+    const cached = AchievementService._unlockStatsCache;
+    if (cached && now - cached.fetchedAt < AchievementService.UNLOCK_STATS_TTL_MS) {
+      return cached;
+    }
+    if (AchievementService._unlockStatsInflight) {
+      return AchievementService._unlockStatsInflight;
+    }
+    const promise = (async () => {
+      const [countsRes, totalRes] = await Promise.all([
+        db.query(`
+          SELECT achievement_id, COUNT(*)::int AS earned_count
+          FROM user_achievements
+          WHERE earned_at IS NOT NULL
+          GROUP BY achievement_id
+        `),
+        db.query(`
+          SELECT COUNT(DISTINCT user_id)::int AS engaged_users
+          FROM user_achievements
+          WHERE earned_at IS NOT NULL
+        `)
+      ]);
+      const counts = new Map();
+      for (const row of countsRes.rows) {
+        counts.set(row.achievement_id, row.earned_count);
+      }
+      const engagedUsers = totalRes.rows[0]?.engaged_users || 0;
+      const entry = { counts, engagedUsers, fetchedAt: Date.now() };
+      if (engagedUsers > 0) {
+        AchievementService._unlockStatsCache = entry;
+      }
+      return entry;
+    })();
+    AchievementService._unlockStatsInflight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (AchievementService._unlockStatsInflight === promise) {
+        AchievementService._unlockStatsInflight = null;
+      }
+    }
+  }
+
+  static attachUnlockStats(rows, stats) {
+    const { counts, engagedUsers } = stats;
+    return rows.map((row) => {
+      const earnedCount = counts.get(row.id) || 0;
+      const unlockPercentage = engagedUsers > 0
+        ? Math.round((1000 * earnedCount) / engagedUsers) / 10
+        : 0;
+      return {
+        ...row,
+        earned_by_count: earnedCount,
+        unlock_percentage: unlockPercentage
+      };
+    });
+  }
+
   // Get user achievements
   static async getUserAchievements(userId) {
     // Includes unlock_percentage so the UI can show how rare each achievement is.
@@ -1122,32 +1163,19 @@ class AchievementService {
         a.*,
         ua.earned_at,
         ua.progress,
-        ua.metadata as earn_metadata,
-        COALESCE(stats.earned_count, 0) AS earned_by_count,
-        CASE
-          WHEN totals.engaged_users > 0 THEN
-            ROUND(100.0 * COALESCE(stats.earned_count, 0) / totals.engaged_users, 1)::float
-          ELSE 0
-        END AS unlock_percentage
+        COALESCE(ua.points_awarded, a.points) AS points,
+        ua.metadata as earn_metadata
       FROM user_achievements ua
       JOIN achievements a ON a.id = ua.achievement_id
-      LEFT JOIN (
-        SELECT achievement_id, COUNT(*) AS earned_count
-        FROM user_achievements
-        WHERE earned_at IS NOT NULL
-        GROUP BY achievement_id
-      ) stats ON stats.achievement_id = a.id
-      CROSS JOIN (
-        SELECT COUNT(DISTINCT user_id) AS engaged_users
-        FROM user_achievements
-        WHERE earned_at IS NOT NULL
-      ) totals
       WHERE ua.user_id = $1
       ORDER BY ua.earned_at DESC
     `;
 
-    const result = await db.query(query, [userId]);
-    return result.rows;
+    const [result, unlockStats] = await Promise.all([
+      db.query(query, [userId]),
+      AchievementService.getUnlockStats()
+    ]);
+    return AchievementService.attachUnlockStats(result.rows, unlockStats);
   }
 
   // Get user stats
@@ -1223,32 +1251,26 @@ class AchievementService {
         END as earned,
         ua.earned_at,
         ua.progress,
-        COALESCE(ua.points_awarded, a.points) AS points,
-        COALESCE(stats.earned_count, 0) AS earned_by_count,
-        CASE
-          WHEN totals.engaged_users > 0 THEN
-            ROUND(100.0 * COALESCE(stats.earned_count, 0) / totals.engaged_users, 1)::float
-          ELSE 0
-        END AS unlock_percentage
+        COALESCE(ua.points_awarded, a.points) AS points
       FROM achievements a
       LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = $1
-      LEFT JOIN (
-        SELECT achievement_id, COUNT(*) AS earned_count
-        FROM user_achievements
-        WHERE earned_at IS NOT NULL
-        GROUP BY achievement_id
-      ) stats ON stats.achievement_id = a.id
-      CROSS JOIN (
-        SELECT COUNT(DISTINCT user_id) AS engaged_users
-        FROM user_achievements
-        WHERE earned_at IS NOT NULL
-      ) totals
       WHERE a.is_active = true
       ORDER BY a.category, a.difficulty, a.points
     `;
 
-    const result = await db.query(query, [userId]);
-    return result.rows;
+    const [result, unlockStats] = await Promise.all([
+      db.query(query, [userId]),
+      AchievementService.getUnlockStats()
+    ]);
+    return AchievementService.attachUnlockStats(result.rows, unlockStats).map(row => {
+      if (!row.criteria?.secret || row.earned_at) return row;
+      return {
+        ...row,
+        name: 'Secret badge',
+        description: 'Reflect in your diary to discover this badge.',
+        criteria: { secret: true }
+      };
+    });
   }
 
   // Update achievement progress
@@ -1449,10 +1471,7 @@ class AchievementService {
   // so a gap made up only of Saturdays/Sundays (Fri -> Mon) does not break a
   // streak. Market holidays are not skipped.
   static longestTradingStreak(dateStrs) {
-    const days = [...new Set(dateStrs.filter(Boolean))]
-      .map(d => Date.parse(`${d}T00:00:00Z`) / (DAY_SECONDS * 1000))
-      .filter(d => Number.isFinite(d))
-      .sort((x, y) => x - y);
+    const days = AchievementService.sortedDayNumbers(dateStrs);
 
     let longest = 0;
     let current = 0;
@@ -1465,6 +1484,31 @@ class AchievementService {
       if (current > longest) longest = current;
     }
     return longest;
+  }
+
+  // Run of trading days that is still going on `today` (YYYY-MM-DD). It ends
+  // once a whole weekday has passed without a trade.
+  static currentTradingStreak(dateStrs, today) {
+    const [todayNumber] = AchievementService.sortedDayNumbers([today]);
+    const days = AchievementService.sortedDayNumbers(dateStrs).filter(day => day <= todayNumber);
+    if (days.length === 0) return 0;
+
+    let i = days.length - 1;
+    if (!AchievementService.onlyWeekendBetween(days[i], todayNumber)) return 0;
+    let streak = 1;
+    while (i > 0 && AchievementService.onlyWeekendBetween(days[i - 1], days[i])) {
+      streak += 1;
+      i -= 1;
+    }
+    return streak;
+  }
+
+  // Distinct dates as day numbers (days since epoch, UTC), oldest first.
+  static sortedDayNumbers(dateStrs) {
+    return [...new Set(dateStrs.filter(Boolean))]
+      .map(d => Date.parse(`${d}T00:00:00Z`) / (DAY_SECONDS * 1000))
+      .filter(d => Number.isFinite(d))
+      .sort((x, y) => x - y);
   }
 
   // True when every calendar day strictly between two day numbers (days since

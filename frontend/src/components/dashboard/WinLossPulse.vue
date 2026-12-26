@@ -176,7 +176,7 @@
 <script setup>
 import { computed } from 'vue'
 import { useCurrencyFormatter } from '@/composables/useCurrencyFormatter'
-import { formatDecimal, formatPercent } from '@/utils/formatters'
+import { formatDecimal, formatPercent, formatProfitFactor } from '@/utils/formatters'
 
 const props = defineProps({
   summary: {
@@ -262,6 +262,8 @@ const worstTrade = computed(() => parseFloat(props.summary.worstTrade) || 0)
 
 const expectancy = computed(() => {
   if (totalTrades.value === 0) return 0
+  // avgWin and avgLoss can be medians; expectancy is the mean result per trade.
+  if (props.summary.expectancy != null) return parseFloat(props.summary.expectancy) || 0
   const wRate = winning.value / totalTrades.value
   const lRate = losing.value / totalTrades.value
   return wRate * avgWin.value - lRate * avgLoss.value
@@ -276,9 +278,7 @@ const expectancyClass = computed(() => {
 const profitFactor = computed(() => parseFloat(props.summary.profitFactor) || 0)
 const profitFactorDisplay = computed(() => {
   if (totalTrades.value === 0) return '—'
-  if (!Number.isFinite(profitFactor.value)) return '∞'
-  if (profitFactor.value === 0) return '0.00'
-  return formatDecimal(profitFactor.value)
+  return formatProfitFactor(profitFactor.value)
 })
 const profitFactorClass = computed(() => {
   if (!Number.isFinite(profitFactor.value)) return 'text-green-700 dark:text-green-400'

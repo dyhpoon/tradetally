@@ -1,10 +1,11 @@
 const Trade = require('../models/Trade');
 const { fetchCurrentPriceForSymbol, computeUnrealized } = require('../services/openPositionPricing');
+const { hasOwnQuote, quoteSymbol } = require('../utils/ownQuote');
 const { renderTradeCardPng } = require('../services/shareCardImageService');
 
 const FALLBACK_IMAGE = '/social-preview-v3.png';
 const SITE_TITLE = 'TradeTally - Trading Journal with Behavioral Analytics';
-const SITE_DESCRIPTION = 'Free trading journal that detects revenge trading, overconfidence, and behavioral patterns. Auto-sync Schwab and IBKR. Open source and self-hostable.';
+const SITE_DESCRIPTION = 'Free trading journal that detects revenge trading, bigger bets after wins, and other behavioral patterns. Auto-sync Schwab and IBKR. Open source and self-hostable.';
 const GENERIC_OG_CACHE = 'public, max-age=300, s-maxage=1800, stale-while-revalidate=86400';
 const PUBLIC_TRADE_OG_CACHE = 'public, max-age=120, s-maxage=600, stale-while-revalidate=3600';
 
@@ -47,8 +48,8 @@ function setCrawlerCacheHeaders(res, cacheControl) {
 // mirroring the trade detail endpoint so the card matches the in-app one.
 async function enrichOpenPosition(trade) {
   const isOpen = !trade.exit_time && !trade.exit_price;
-  if (!isOpen || trade.instrument_type === 'option') return;
-  const price = await fetchCurrentPriceForSymbol(trade.underlying_symbol || trade.symbol, null);
+  if (!isOpen || !hasOwnQuote(trade)) return;
+  const price = await fetchCurrentPriceForSymbol(quoteSymbol(trade), null);
   if (price == null) return;
   trade.current_price = price;
   const { unrealizedPnl, unrealizedPnlPercent } = computeUnrealized(trade, price);
