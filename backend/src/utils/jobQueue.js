@@ -141,7 +141,7 @@ class JobQueue {
    * (see utils/jobQueueConfig.js) are excluded so each type has exactly
    * one owner.
    */
-  async getNextJob() {
+  async getNextJob(onlyTypes = null) {
     const query = `
       UPDATE job_queue
       SET status = 'processing', started_at = CURRENT_TIMESTAMP
@@ -149,6 +149,7 @@ class JobQueue {
         SELECT id FROM job_queue
         WHERE status = 'pending'
           AND NOT (type = ANY($1))
+          AND ($2::text[] IS NULL OR type = ANY($2))
         ORDER BY priority ASC, created_at ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
@@ -157,7 +158,7 @@ class JobQueue {
     `;
 
     try {
-      const result = await db.query(query, [PARALLEL_JOB_TYPES]);
+      const result = await db.query(query, [PARALLEL_JOB_TYPES, onlyTypes]);
       
       if (result.rows[0]) {
         logger.logImport(`Claimed job ${result.rows[0].id} of type ${result.rows[0].type}`);
@@ -314,8 +315,8 @@ class JobQueue {
   /**
    * Process the next job in queue
    */
-  async processNextJob() {
-    const job = await this.getNextJob();
+  async processNextJob(repairTypes) {
+    const job = await this.getNextJob(repairTypes);
     if (!job) {
       return false; // No job found - this is normal, don't log it
     }
@@ -340,6 +341,9 @@ class JobQueue {
         logger.logError(`Unexpected job data type for job ${job.id}: ${typeof job.data}`);
         logger.logError(`Raw job data: ${job.data}`);
         throw new Error(`Unexpected job data type: ${typeof job.data}`);
+      }
+      if (repairTypes && (!job.user_id || data.userId !== job.user_id)) {
+        throw new Error('Repair job owner does not match its payload');
       }
       let result = null;
 

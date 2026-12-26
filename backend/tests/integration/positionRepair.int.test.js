@@ -40,6 +40,27 @@ beforeEach(async () => {
 afterEach(() => jest.restoreAllMocks());
 afterAll(() => db.pool.end());
 
+describe('deployment repairs', () => {
+  test('leaves higher priority unrelated work pending and runs a repair only once', async () => {
+    const data = { userId: user };
+    await insert('job_queue', { user_id: user, type: 'leaderboard_update', priority: 1, data });
+    await insert('job_queue', { user_id: user, type: 'position_repair', priority: 4, data });
+    expect(await jobQueue.processNextJob(['position_repair'])).toBe(true);
+    expect(await jobQueue.processNextJob(['position_repair'])).toBe(false);
+    expect((await db.query('SELECT type, status FROM job_queue ORDER BY priority')).rows).toEqual([
+      { type: 'leaderboard_update', status: 'pending' },
+      { type: 'position_repair', status: 'completed' }
+    ]);
+  });
+
+  test('rejects a repair for the wrong account', async () => {
+    await insert('job_queue', { user_id: user, type: 'position_repair', data: { userId: 'other' } });
+    await jobQueue.processNextJob(['position_repair']);
+    expect((await db.query('SELECT status, error FROM job_queue')).rows[0])
+      .toMatchObject({ status: 'failed', error: expect.stringContaining('owner') });
+  });
+});
+
 describe('repeated trades', () => {
   test('one sync connection keeps a single copy, with what the user added to the other', async () => {
     const broker_connection_id = await insert('broker_connections', { user_id: user, broker_type: 'schwab' });
